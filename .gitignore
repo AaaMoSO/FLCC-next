@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.env
+.env.*
+!.env.example
+
+# 本地密钥配置，禁止提交到公开仓库
+模块/*/优先配置.json

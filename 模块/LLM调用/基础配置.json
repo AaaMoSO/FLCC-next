@@ -1,0 +1,8 @@
+{
+  "api_url": "https://api.deepseek.com",
+  "api_protocol": "openai-chat-completions",
+  "api_key": "",
+  "model": "deepseek-flash",
+  "reasoning_effort": "none",
+  "image_detail": "high"
+}
