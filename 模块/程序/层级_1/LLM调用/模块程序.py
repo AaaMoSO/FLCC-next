@@ -26,6 +26,7 @@ def call_LLM(
     model: str | None = None,
     reasoning_effort: str | None = None,
     image_detail: str | None = None,
+    json_mode: bool | None = None,
 ) -> Any:
     """调用 LLM，并返回 API 响应体的完整内容。
 
@@ -42,6 +43,8 @@ def call_LLM(
         image_detail: 图像细节等级，例如 ``auto``、``low``、``high``；
             默认读取配置文件。当前输入仅为纯文本，因此该字段暂不进入请求体，
             保留给后续多模态输入使用。
+        json_mode: 是否启用 JSON 模式；默认读取配置文件。启用后会要求 API
+            以 JSON 对象格式返回内容。
 
     Returns:
         API 返回的完整响应体。JSON 响应会解析为 Python 对象，非 JSON 响应
@@ -89,12 +92,22 @@ def call_LLM(
         "image_detail": (
             image_detail if image_detail is not None else config.get("image_detail")
         ),
+        "json_mode": (
+            json_mode if json_mode is not None else config.get("json_mode", False)
+        ),
     }
 
+    required_string_fields = (
+        "api_url",
+        "api_protocol",
+        "model",
+        "reasoning_effort",
+        "image_detail",
+    )
     missing_or_invalid = [
         key
-        for key, value in settings.items()
-        if key != "api_key" and (not isinstance(value, str) or not value.strip())
+        for key in required_string_fields
+        if not isinstance(settings[key], str) or not settings[key].strip()
     ]
     if missing_or_invalid:
         raise ValueError(
@@ -102,6 +115,8 @@ def call_LLM(
         )
     if settings["api_key"] is not None and not isinstance(settings["api_key"], str):
         raise ValueError("api_key 必须是字符串")
+    if not isinstance(settings["json_mode"], bool):
+        raise ValueError("json_mode 必须是布尔值")
 
     normalized_protocol = (
         settings["api_protocol"].strip().lower().replace("_", "-")
@@ -113,6 +128,8 @@ def call_LLM(
             "input": prompt,
             "reasoning": {"effort": settings["reasoning_effort"].strip()},
         }
+        if settings["json_mode"]:
+            payload["text"] = {"format": {"type": "json_object"}}
     elif normalized_protocol in {
         "openai-chat-completions",
         "openai-chat",
@@ -124,6 +141,8 @@ def call_LLM(
             "messages": [{"role": "user", "content": prompt}],
             "reasoning_effort": settings["reasoning_effort"].strip(),
         }
+        if settings["json_mode"]:
+            payload["response_format"] = {"type": "json_object"}
     else:
         raise ValueError(
             "不支持的 api_protocol："

@@ -1,0 +1,6 @@
+{
+  "press_hold_ms": 30,
+  "hotkey_key_interval_ms": 20,
+  "hotkey_hold_ms": 40,
+  "type_interval_ms": 0
+}
