@@ -65,6 +65,8 @@ def _validate_step(step: Any) -> dict[str, Any]:
         raise _ProtocolError("protocol/invalid-step", "value 必须是对象")
 
     return {"kind": kind, "tool": tool, "value": value}
+
+
 def run_step(step: Any, *, observer=None) -> dict[str, Any]:
     """校验并执行一个工具步骤，原样返回所选工具的 execute 结果。
 
