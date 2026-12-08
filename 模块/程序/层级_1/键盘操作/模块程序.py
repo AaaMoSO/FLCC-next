@@ -26,7 +26,22 @@ _INPUT_LOCK = threading.RLock()
 
 _KEYEVENTF_KEYUP = 0x0002
 _KEYEVENTF_UNICODE = 0x0004
+_WM_CHAR = 0x0102
 _ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wintypes.DWORD),
+        ("flags", wintypes.DWORD),
+        ("hwndActive", wintypes.HWND),
+        ("hwndFocus", wintypes.HWND),
+        ("hwndCapture", wintypes.HWND),
+        ("hwndMenuOwner", wintypes.HWND),
+        ("hwndMoveSize", wintypes.HWND),
+        ("hwndCaret", wintypes.HWND),
+        ("rcCaret", wintypes.RECT),
+    ]
 
 
 class _MOUSEINPUT(ctypes.Structure):
@@ -77,6 +92,25 @@ class _INPUT(ctypes.Structure):
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(_INPUT), ctypes.c_int)
 _user32.SendInput.restype = wintypes.UINT
+_user32.GetWindowThreadProcessId.argtypes = (
+    wintypes.HWND,
+    ctypes.POINTER(wintypes.DWORD),
+)
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.GetGUIThreadInfo.argtypes = (
+    wintypes.DWORD,
+    ctypes.POINTER(_GUITHREADINFO),
+)
+_user32.GetGUIThreadInfo.restype = wintypes.BOOL
+_user32.IsWindow.argtypes = (wintypes.HWND,)
+_user32.IsWindow.restype = wintypes.BOOL
+_user32.SendMessageW.argtypes = (
+    wintypes.HWND,
+    wintypes.UINT,
+    wintypes.WPARAM,
+    wintypes.LPARAM,
+)
+_user32.SendMessageW.restype = ctypes.c_ssize_t
 
 
 class _ToolError(Exception):
@@ -187,6 +221,40 @@ def _unicode_input(scan: int, flags: int = 0) -> _INPUT:
             )
         ),
     )
+
+
+def _uses_wm_char(character: str) -> bool:
+    """BMP 字符通过 WM_CHAR 投递，非 BMP 字符通过 SendInput 投递。
+
+    部分应用会错误处理 SendInput 发送的全角标点，导致标点重复或
+    后续字符被吞。BMP 字符统一使用焦点窗口的 WM_CHAR，可以避免
+    这类问题；Emoji 等非 BMP 字符仍使用 SendInput，并等待输入队列
+    处理完成后再继续，避免两种投递方式发生顺序错乱。
+    """
+    return ord(character) <= 0xFFFF
+
+
+def _focused_window() -> int:
+    foreground = int(_user32.GetForegroundWindow() or 0)
+    if foreground <= 0:
+        raise _ToolError("keyboard/no-focus-window", "没有可用的前台窗口")
+
+    thread_id = int(_user32.GetWindowThreadProcessId(foreground, None))
+    if thread_id:
+        info = _GUITHREADINFO()
+        info.cbSize = ctypes.sizeof(_GUITHREADINFO)
+        if _user32.GetGUIThreadInfo(thread_id, ctypes.byref(info)):
+            if info.hwndFocus:
+                return int(info.hwndFocus)
+    return foreground
+
+
+def _send_wm_char(hwnd: int, code_unit: int) -> None:
+    if not _user32.IsWindow(hwnd):
+        raise _ToolError("keyboard/no-focus-window", "当前焦点窗口无效")
+    _user32.SendMessageW(hwnd, _WM_CHAR, code_unit, 1)
+
+
 _KEYS = {
     "backspace": 0x08,
     "tab": 0x09,
@@ -289,11 +357,22 @@ def _hotkey(keys: Any, key_interval_ms: int, hold_ms: int) -> None:
 def _type_text(text: Any, interval_ms: int, press_hold_ms: int) -> None:
     if not isinstance(text, str):
         raise _ToolError("keyboard/invalid-text", "text 必须是字符串")
+    has_non_bmp = any(ord(character) > 0xFFFF for character in text)
+    effective_interval_ms = max(interval_ms, 5) if has_non_bmp else interval_ms
+    message_window: int | None = None
     for character in text:
         if character == "\n":
             _press_key("enter", press_hold_ms)
         elif character == "\t":
             _press_key("tab", press_hold_ms)
+        elif _uses_wm_char(character):
+            if message_window is None:
+                message_window = _focused_window()
+            _sent("按下")
+            try:
+                _send_wm_char(message_window, ord(character))
+            finally:
+                _sent("松开")
         else:
             encoded = character.encode("utf-16-le")
             for index in range(0, len(encoded), 2):
@@ -302,8 +381,10 @@ def _type_text(text: Any, interval_ms: int, press_hold_ms: int) -> None:
                     _send_input(_unicode_input(scan, 0))
                 finally:
                     _send_input(_unicode_input(scan, _KEYEVENTF_KEYUP))
-        if interval_ms:
-            time.sleep(interval_ms / 1000)
+            # 让输入队列先处理非 BMP 字符，再继续投递后续 WM_CHAR。
+            time.sleep(0.02)
+        if effective_interval_ms:
+            time.sleep(effective_interval_ms / 1000)
 _ALLOWED_FIELDS = {
     "press": {"mode", "key", "wait_ms"},
     "hotkey": {"mode", "keys", "wait_ms"},
