@@ -33,8 +33,8 @@ def _validate_scale(scale: Any) -> float:
     if isinstance(scale, bool) or not isinstance(scale, (int, float)):
         raise ValueError("scale 必须是数字")
     value = float(scale)
-    if not math.isfinite(value) or not 1.0 <= value <= 100.0:
-        raise ValueError("scale 必须在 [1, 100] 范围内，表示百分比")
+    if not math.isfinite(value) or value < 1.0:
+        raise ValueError("scale 必须是大于等于 1 的有限数字，表示百分比")
     return value
 
 
@@ -92,12 +92,12 @@ def resize_image(
     scale: float,
     output_folder: str | Path | None = None,
 ) -> str:
-    """按百分比缩小图片。
+    """按百分比缩放图片，可缩小或放大。
 
     Args:
         image_path: 待处理图片路径。
-        scale: 缩放比例，单位为百分比，省略百分号。例如 75 表示 75%。
-            允许 1 到 100 之间的浮点数。
+        scale: 缩放比例，单位为百分比，省略百分号。例如 75 表示 75%，
+            200 表示放大到 200%。允许大于等于 1 的有限浮点数。
         output_folder: 可选输出文件夹。省略时使用基础配置中的
             ``output_folder``。
 

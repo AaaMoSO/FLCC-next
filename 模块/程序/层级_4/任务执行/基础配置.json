@@ -1,0 +1,5 @@
+{
+  "prompt_folder": "提示词",
+  "planning_scale": 120,
+  "max_steps": 100
+}
