@@ -11,6 +11,7 @@ import json
 import math
 import os
 import queue
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -45,6 +46,62 @@ _LOOPBACK_KEYWORDS = (
     "wave out mix",
 )
 _POLL_INTERVAL_SECONDS = 0.01
+_VISUAL_REFRESH_SECONDS = 0.1
+_BAR_WIDTH = 10
+
+
+class _TerminalVolumeMeter:
+    """在当前终端行内显示临时音量条和录音时长。"""
+
+    def __init__(
+        self,
+        max_duration_seconds: float,
+        *,
+        enabled: bool,
+        stream: Any | None = None,
+    ) -> None:
+        self.max_duration_seconds = max_duration_seconds
+        self.enabled = enabled
+        self.stream = stream if stream is not None else sys.stderr
+        self.level = 0.0
+        self.active = False
+
+    def start(self) -> None:
+        if not self.enabled:
+            return
+        self.active = True
+        self._write(0.0)
+
+    def update_audio(self, indata: np.ndarray) -> None:
+        if not self.active:
+            return
+        samples = indata.astype(np.float32) / 32768.0
+        rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size else 0.0
+        decibels = 20.0 * math.log10(max(rms, 1e-6))
+        normalized = min(1.0, max(0.0, (decibels + 60.0) / 60.0))
+        self.level = 0.7 * normalized + 0.3 * self.level
+
+    def render(self, elapsed_seconds: float) -> None:
+        if not self.active:
+            return
+        self._write(elapsed_seconds)
+
+    def finish(self) -> None:
+        if not self.active:
+            return
+        try:
+            self.stream.write("\r\x1b[2K")
+            self.stream.flush()
+        finally:
+            self.active = False
+            self.level = 0.0
+
+    def _write(self, elapsed_seconds: float) -> None:
+        filled = min(_BAR_WIDTH, max(0, int(round(self.level * _BAR_WIDTH))))
+        bar = "[" + "■" * filled + "□" * (_BAR_WIDTH - filled) + "]"
+        duration = f"{elapsed_seconds:.1f}s/{self.max_duration_seconds:g}s"
+        self.stream.write(f"\r\x1b[2K{bar} {duration}")
+        self.stream.flush()
 _user32 = ctypes.WinDLL("user32", use_last_error=True)
 _user32.GetAsyncKeyState.argtypes = (ctypes.c_int,)
 _user32.GetAsyncKeyState.restype = ctypes.c_short
@@ -65,6 +122,18 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("语音录制配置根节点必须是 JSON 对象")
     return config
+
+
+def _visualization_enabled(config: dict[str, Any]) -> bool:
+    visualization = config.get("visualization", {})
+    if visualization is None:
+        return False
+    if not isinstance(visualization, dict):
+        raise ValueError("visualization 必须是 JSON 对象")
+    enabled = visualization.get("enabled", False)
+    if not isinstance(enabled, bool):
+        raise ValueError("visualization.enabled 必须是布尔值")
+    return enabled
 
 
 def _number(value: Any, name: str, minimum: float | None = None) -> float:
@@ -371,12 +440,26 @@ def record_audio(
     device = _resolve_input_device(effective_device, effective_exclude)
     capture_rate = _choose_capture_rate(device, target_rate, effective_channels)
 
+    visualization_enabled = _visualization_enabled(config)
+    terminal_visualization = (
+        visualization_enabled
+        and sys.stderr is not None
+        and sys.stderr.isatty()
+    )
+    visualizer = (
+        _TerminalVolumeMeter(max_duration, enabled=True)
+        if terminal_visualization
+        else None
+    )
+
     blocks: queue.Queue[np.ndarray] = queue.Queue()
     stream_status: list[str] = []
 
     def callback(indata: np.ndarray, frames: int, time_info: Any, status: Any) -> None:
         if status:
             stream_status.append(str(status))
+        if visualizer is not None:
+            visualizer.update_audio(indata)
         blocks.put(indata.copy())
 
     stream: sd.InputStream | None = None
@@ -416,10 +499,24 @@ def record_audio(
             ) from exc
 
         started_at = time.monotonic()
-        while all(_is_key_down(vk) for vk in active_virtual_keys):
-            if time.monotonic() - started_at >= max_duration:
-                break
-            time.sleep(_POLL_INTERVAL_SECONDS)
+        if visualizer is not None:
+            visualizer.start()
+        last_render = started_at
+        try:
+            while all(_is_key_down(vk) for vk in active_virtual_keys):
+                now = time.monotonic()
+                if (
+                    visualizer is not None
+                    and now - last_render >= _VISUAL_REFRESH_SECONDS
+                ):
+                    visualizer.render(now - started_at)
+                    last_render = now
+                if now - started_at >= max_duration:
+                    break
+                time.sleep(_POLL_INTERVAL_SECONDS)
+        finally:
+            if visualizer is not None:
+                visualizer.finish()
 
         stream.stop()
         stream.close()
