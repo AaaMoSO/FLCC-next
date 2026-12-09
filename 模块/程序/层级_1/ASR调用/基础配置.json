@@ -1,8 +1,18 @@
 {
+  "backend": "remote",
   "api_url": "https://api.deepseek.com/v1/tools/asr",
   "api_key": "",
   "connect_timeout_seconds": 15,
   "read_timeout_seconds": 180,
   "max_attempts": 2,
-  "retry_delay_ms": 1000
+  "retry_delay_ms": 1000,
+  "local": {
+    "model": "Qwen/Qwen3-ASR-0.6B",
+    "device_map": "auto",
+    "dtype": "auto",
+    "language": null,
+    "context": "",
+    "max_new_tokens": 512,
+    "max_inference_batch_size": 4
+  }
 }

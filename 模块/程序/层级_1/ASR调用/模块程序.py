@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,24 @@ _WAV_SAMPLE_RATES = {
     48000,
 }
 _RETRY_STATUS_CODES = {429, 503, 504}
+
+_LOCAL_MODEL: Any | None = None
+_LOCAL_MODEL_SIGNATURE: tuple[Any, ...] | None = None
+_LOCAL_MODEL_LOCK = threading.Lock()
+_LOCAL_INFERENCE_LOCK = threading.Lock()
+
+_LANGUAGE_ALIASES = {
+    "zh": "Chinese",
+    "chinese": "Chinese",
+    "en": "English",
+    "english": "English",
+    "yue": "Cantonese",
+    "cantonese": "Cantonese",
+    "ja": "Japanese",
+    "japanese": "Japanese",
+    "ko": "Korean",
+    "korean": "Korean",
+}
 
 
 class _ASRError(Exception):
@@ -120,6 +139,66 @@ def _load_config() -> dict[str, Any]:
             "retry_delay_ms 必须是大于等于 0 的整数",
         )
 
+    backend = config.get("backend", "remote")
+    if not isinstance(backend, str) or backend.strip().lower() not in {"remote", "local"}:
+        raise _ASRError(
+            "asr/invalid-config",
+            "backend 必须是 remote 或 local",
+        )
+
+    local_config = config.get("local")
+    if not isinstance(local_config, dict):
+        raise _ASRError("asr/invalid-config", "local 必须是 JSON 对象")
+
+    local_model = local_config.get("model")
+    if not isinstance(local_model, str) or not local_model.strip():
+        raise _ASRError("asr/invalid-config", "local.model 必须是非空字符串")
+
+    local_device_map = local_config.get("device_map", "auto")
+    if not isinstance(local_device_map, str) or not local_device_map.strip():
+        raise _ASRError("asr/invalid-config", "local.device_map 必须是非空字符串")
+
+    local_dtype = local_config.get("dtype", "auto")
+    if (
+        not isinstance(local_dtype, str)
+        or local_dtype.strip().lower()
+        not in {"auto", "float16", "bfloat16", "float32"}
+    ):
+        raise _ASRError(
+            "asr/invalid-config",
+            "local.dtype 必须是 auto、float16、bfloat16 或 float32",
+        )
+
+    local_language = local_config.get("language")
+    if local_language is not None and not isinstance(local_language, str):
+        raise _ASRError("asr/invalid-config", "local.language 必须是字符串或 null")
+
+    local_context = local_config.get("context", "")
+    if not isinstance(local_context, str):
+        raise _ASRError("asr/invalid-config", "local.context 必须是字符串")
+
+    local_max_new_tokens = local_config.get("max_new_tokens", 512)
+    if (
+        isinstance(local_max_new_tokens, bool)
+        or not isinstance(local_max_new_tokens, int)
+        or local_max_new_tokens < 1
+    ):
+        raise _ASRError(
+            "asr/invalid-config",
+            "local.max_new_tokens 必须是大于等于 1 的整数",
+        )
+
+    local_max_batch_size = local_config.get("max_inference_batch_size", 4)
+    if (
+        isinstance(local_max_batch_size, bool)
+        or not isinstance(local_max_batch_size, int)
+        or local_max_batch_size < 1
+    ):
+        raise _ASRError(
+            "asr/invalid-config",
+            "local.max_inference_batch_size 必须是大于等于 1 的整数",
+        )
+
     return {
         "api_url": api_url.strip(),
         "api_key": api_key.strip(),
@@ -127,6 +206,20 @@ def _load_config() -> dict[str, Any]:
         "read_timeout_seconds": float(read_timeout_seconds),
         "max_attempts": max_attempts,
         "retry_delay_ms": retry_delay_ms,
+        "backend": backend.strip().lower(),
+        "local": {
+            "model": local_model.strip(),
+            "device_map": local_device_map.strip(),
+            "dtype": local_dtype.strip().lower(),
+            "language": (
+                local_language.strip()
+                if isinstance(local_language, str) and local_language.strip()
+                else None
+            ),
+            "context": local_context,
+            "max_new_tokens": local_max_new_tokens,
+            "max_inference_batch_size": local_max_batch_size,
+        },
     }
 
 
@@ -231,24 +324,178 @@ def _parse_success(response: requests.Response) -> dict[str, Any]:
     })
 
 
-def transcribe_audio(audio_path: str | Path) -> dict[str, Any]:
+def _normalize_language(value: str | None) -> str | None:
+    if not value:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return _LANGUAGE_ALIASES.get(text.lower(), text)
+
+
+def _resolve_torch_dtype(torch_module: Any, dtype_name: str, device_map: str) -> Any:
+    if dtype_name == "auto":
+        if "cuda" in device_map and torch_module.cuda.is_available():
+            return torch_module.float16
+        return torch_module.float32
+    return {
+        "float16": torch_module.float16,
+        "bfloat16": torch_module.bfloat16,
+        "float32": torch_module.float32,
+    }[dtype_name]
+
+
+def _local_model_signature(local_config: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        local_config["model"],
+        local_config["device_map"],
+        local_config["dtype"],
+        local_config["max_new_tokens"],
+        local_config["max_inference_batch_size"],
+    )
+
+
+def _create_local_model(local_config: dict[str, Any]) -> Any:
+    try:
+        import torch
+        from qwen_asr import Qwen3ASRModel
+    except Exception as exc:
+        raise _ASRError(
+            "asr/local-dependency-error",
+            "本地 ASR 依赖未安装或无法导入："
+            f"{type(exc).__name__}: {exc}",
+        ) from exc
+
+    device_map = local_config["device_map"]
+    if device_map == "auto" and not torch.cuda.is_available():
+        device_map = "cpu"
+    dtype = _resolve_torch_dtype(torch, local_config["dtype"], device_map)
+
+    try:
+        return Qwen3ASRModel.from_pretrained(
+            local_config["model"],
+            device_map=device_map,
+            dtype=dtype,
+            max_inference_batch_size=local_config["max_inference_batch_size"],
+            max_new_tokens=local_config["max_new_tokens"],
+        )
+    except Exception as exc:
+        raise _ASRError(
+            "asr/local-model-error",
+            f"加载本地 ASR 模型失败：{type(exc).__name__}: {exc}",
+        ) from exc
+
+
+def _get_local_model(local_config: dict[str, Any]) -> Any:
+    global _LOCAL_MODEL, _LOCAL_MODEL_SIGNATURE
+
+    signature = _local_model_signature(local_config)
+    with _LOCAL_MODEL_LOCK:
+        if _LOCAL_MODEL is not None and _LOCAL_MODEL_SIGNATURE == signature:
+            return _LOCAL_MODEL
+
+        model = _create_local_model(local_config)
+        _LOCAL_MODEL = model
+        _LOCAL_MODEL_SIGNATURE = signature
+        return model
+
+
+def _validate_local_audio(audio_path: str | Path) -> tuple[Path, int]:
+    path = Path(audio_path).expanduser()
+    if not path.is_absolute():
+        path = (Path.cwd() / path).resolve()
+    if not path.is_file():
+        raise _ASRError("asr/file-not-found", f"音频文件不存在：{path}")
+    try:
+        info = sf.info(path)
+    except Exception as exc:
+        raise _ASRError(
+            "asr/invalid-audio",
+            f"无法识别音频格式：{type(exc).__name__}: {exc}",
+        ) from exc
+    if not info.duration or float(info.duration) <= 0:
+        raise _ASRError("asr/invalid-audio", "音频时长必须大于 0")
+    return path, int(round(float(info.duration) * 1000))
+
+
+def _transcribe_local(
+    audio_path: str | Path,
+    config: dict[str, Any],
+    started: float,
+) -> dict[str, Any]:
+    path, duration_ms = _validate_local_audio(audio_path)
+    local_config = config["local"]
+    model = _get_local_model(local_config)
+    language = _normalize_language(local_config["language"])
+
+    try:
+        with _LOCAL_INFERENCE_LOCK:
+            results = model.transcribe(
+                str(path),
+                context=local_config["context"],
+                language=language,
+            )
+    except Exception as exc:
+        raise _ASRError(
+            "asr/local-inference-error",
+            f"本地 ASR 识别失败：{type(exc).__name__}: {exc}",
+        ) from exc
+
+    if not isinstance(results, list) or not results:
+        raise _ASRError("asr/local-inference-error", "本地 ASR 未返回识别结果")
+
+    item = results[0]
+    text = getattr(item, "text", None)
+    if not isinstance(text, str):
+        raise _ASRError("asr/local-inference-error", "本地 ASR 返回结果缺少 text")
+
+    return _ok({
+        "text": text,
+        "request_id": None,
+        "duration_ms": duration_ms,
+        "empty": text.strip() == "",
+        "language": getattr(item, "language", ""),
+        "backend": "local",
+        "model": local_config["model"],
+        "耗时毫秒": round((time.perf_counter() - started) * 1000, 1),
+    })
+
+
+def transcribe_audio(
+    audio_path: str | Path,
+    backend: str | None = None,
+) -> dict[str, Any]:
     """把本地音频文件转写为文字。
 
     Args:
-        audio_path: 本地音频文件路径。支持 16 位 PCM WAV 或 Ogg Opus，
-            文件大小不超过 8 MiB，时长不超过 120 秒。
+        audio_path: 本地音频文件路径。
+        backend: 可选后端，必须是 ``remote`` 或 ``local``；省略时使用
+            配置中的 ``backend``。
 
     Returns:
         统一结果字典。成功时 ``data`` 包含 ``text``、``request_id``、
-        ``duration_ms``、``empty`` 和 ``耗时毫秒``；失败时 ``ok=False``，
-        ``error`` 包含 ``code`` 和 ``message``。
+        ``duration_ms``、``empty``、``backend`` 和 ``耗时毫秒``；失败时
+        ``ok=False``，``error`` 包含 ``code`` 和 ``message``。
 
     Raises:
-        不主动向调用方抛出预期网络或 API 错误，统一在返回值中表达。
+        不主动向调用方抛出预期网络、模型或 API 错误，统一在返回值中表达。
     """
     started = time.perf_counter()
     try:
         config = _load_config()
+        if backend is None:
+            effective_backend = config["backend"]
+        elif isinstance(backend, str) and backend.strip().lower() in {"remote", "local"}:
+            effective_backend = backend.strip().lower()
+        else:
+            raise _ASRError(
+                "asr/invalid-backend",
+                "backend 必须是 remote 或 local",
+            )
+
+        if effective_backend == "local":
+            return _transcribe_local(audio_path, config, started)
+
         path, mime_type = _validate_audio(audio_path)
         if not config["api_key"]:
             return _fail("asr/missing-api-key", "ASR 调用 api_key 未配置")
@@ -285,6 +532,7 @@ def transcribe_audio(audio_path: str | Path) -> dict[str, Any]:
 
             if response.status_code == 200:
                 result = _parse_success(response)
+                result["data"]["backend"] = "remote"
                 result["data"]["耗时毫秒"] = round(
                     (time.perf_counter() - started) * 1000,
                     1,
