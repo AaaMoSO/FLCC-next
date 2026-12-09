@@ -4,7 +4,7 @@
   "exclude_system_audio": true,
   "max_duration_seconds": 120,
   "hotkeys": [
-    "ctrl+alt+r"
+    "space"
   ],
   "sample_rate": 16000,
   "channels": 1,

@@ -477,32 +477,33 @@ def record_audio(
                 f"打开录音输入设备失败：{type(exc).__name__}: {exc}"
             ) from exc
 
-        while True:
-            action = next(
-                (
-                    (hotkey, virtual_keys)
-                    for hotkey, virtual_keys in normalized_hotkeys
-                    if all(_is_key_down(vk) for vk in virtual_keys)
-                ),
-                None,
-            )
-            if action is not None:
-                active_hotkey, active_virtual_keys = action
-                break
-            time.sleep(_POLL_INTERVAL_SECONDS)
-
         try:
-            stream.start()
-        except Exception as exc:
-            raise RuntimeError(
-                f"开始录音失败：{type(exc).__name__}: {exc}"
-            ) from exc
+            if visualizer is not None:
+                visualizer.start()
 
-        started_at = time.monotonic()
-        if visualizer is not None:
-            visualizer.start()
-        last_render = started_at
-        try:
+            while True:
+                action = next(
+                    (
+                        (hotkey, virtual_keys)
+                        for hotkey, virtual_keys in normalized_hotkeys
+                        if all(_is_key_down(vk) for vk in virtual_keys)
+                    ),
+                    None,
+                )
+                if action is not None:
+                    active_hotkey, active_virtual_keys = action
+                    break
+                time.sleep(_POLL_INTERVAL_SECONDS)
+
+            try:
+                stream.start()
+            except Exception as exc:
+                raise RuntimeError(
+                    f"开始录音失败：{type(exc).__name__}: {exc}"
+                ) from exc
+
+            started_at = time.monotonic()
+            last_render = started_at
             while all(_is_key_down(vk) for vk in active_virtual_keys):
                 now = time.monotonic()
                 if (
