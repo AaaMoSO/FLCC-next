@@ -437,9 +437,6 @@ def record_audio(
     if format_name == "OGG" and target_rate not in {8000, 12000, 16000, 24000, 48000}:
         raise ValueError("Ogg Opus 采样率必须是 8000、12000、16000、24000 或 48000")
 
-    device = _resolve_input_device(effective_device, effective_exclude)
-    capture_rate = _choose_capture_rate(device, target_rate, effective_channels)
-
     visualization_enabled = _visualization_enabled(config)
     terminal_visualization = (
         visualization_enabled
@@ -464,6 +461,12 @@ def record_audio(
 
     stream: sd.InputStream | None = None
     try:
+        if visualizer is not None:
+            visualizer.start()
+
+        device = _resolve_input_device(effective_device, effective_exclude)
+        capture_rate = _choose_capture_rate(device, target_rate, effective_channels)
+
         try:
             stream = sd.InputStream(
                 device=device,
@@ -477,47 +480,40 @@ def record_audio(
                 f"打开录音输入设备失败：{type(exc).__name__}: {exc}"
             ) from exc
 
+        while True:
+            action = next(
+                (
+                    (hotkey, virtual_keys)
+                    for hotkey, virtual_keys in normalized_hotkeys
+                    if all(_is_key_down(vk) for vk in virtual_keys)
+                ),
+                None,
+            )
+            if action is not None:
+                active_hotkey, active_virtual_keys = action
+                break
+            time.sleep(_POLL_INTERVAL_SECONDS)
+
         try:
-            if visualizer is not None:
-                visualizer.start()
+            stream.start()
+        except Exception as exc:
+            raise RuntimeError(
+                f"开始录音失败：{type(exc).__name__}: {exc}"
+            ) from exc
 
-            while True:
-                action = next(
-                    (
-                        (hotkey, virtual_keys)
-                        for hotkey, virtual_keys in normalized_hotkeys
-                        if all(_is_key_down(vk) for vk in virtual_keys)
-                    ),
-                    None,
-                )
-                if action is not None:
-                    active_hotkey, active_virtual_keys = action
-                    break
-                time.sleep(_POLL_INTERVAL_SECONDS)
-
-            try:
-                stream.start()
-            except Exception as exc:
-                raise RuntimeError(
-                    f"开始录音失败：{type(exc).__name__}: {exc}"
-                ) from exc
-
-            started_at = time.monotonic()
-            last_render = started_at
-            while all(_is_key_down(vk) for vk in active_virtual_keys):
-                now = time.monotonic()
-                if (
-                    visualizer is not None
-                    and now - last_render >= _VISUAL_REFRESH_SECONDS
-                ):
-                    visualizer.render(now - started_at)
-                    last_render = now
-                if now - started_at >= max_duration:
-                    break
-                time.sleep(_POLL_INTERVAL_SECONDS)
-        finally:
-            if visualizer is not None:
-                visualizer.finish()
+        started_at = time.monotonic()
+        last_render = started_at
+        while all(_is_key_down(vk) for vk in active_virtual_keys):
+            now = time.monotonic()
+            if (
+                visualizer is not None
+                and now - last_render >= _VISUAL_REFRESH_SECONDS
+            ):
+                visualizer.render(now - started_at)
+                last_render = now
+            if now - started_at >= max_duration:
+                break
+            time.sleep(_POLL_INTERVAL_SECONDS)
 
         stream.stop()
         stream.close()
@@ -558,6 +554,8 @@ def record_audio(
             raise RuntimeError(f"录音文件创建失败：{final_path}")
         return str(final_path.resolve())
     finally:
+        if visualizer is not None:
+            visualizer.finish()
         if stream is not None:
             try:
                 stream.stop()
