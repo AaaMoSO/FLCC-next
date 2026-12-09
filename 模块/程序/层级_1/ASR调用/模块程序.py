@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +48,29 @@ _LOCAL_CPP_SESSION: Any | None = None
 _LOCAL_CPP_INFO: dict[str, Any] | None = None
 _LOCAL_DLL_HANDLE: Any | None = None
 _LOCAL_CPP_LOCK = threading.Lock()
+_NATIVE_OUTPUT_LOCK = threading.Lock()
 _LOCAL_CPP_INFERENCE_LOCK = threading.Lock()
+
+
+@contextmanager
+def _suppress_native_output():
+    """在文件描述符层面临时屏蔽 C/C++ 库的输出。"""
+    with _NATIVE_OUTPUT_LOCK:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
+        saved_stdout_fd = os.dup(1)
+        saved_stderr_fd = os.dup(2)
+        try:
+            os.dup2(devnull_fd, 1)
+            os.dup2(devnull_fd, 2)
+            yield
+        finally:
+            os.dup2(saved_stdout_fd, 1)
+            os.dup2(saved_stderr_fd, 2)
+            os.close(saved_stdout_fd)
+            os.close(saved_stderr_fd)
+            os.close(devnull_fd)
 
 
 class _ASRError(Exception):
@@ -405,7 +429,9 @@ def initialize_local_asr() -> dict[str, Any]:
             os.environ["TRANSCRIBE_LIBRARY"] = str(library_path.resolve())
 
             try:
-                import transcribe_cpp
+                with _suppress_native_output():
+                    import transcribe_cpp
+                transcribe_cpp.set_log_callback(None)
             except Exception as exc:
                 raise _ASRError(
                     "asr/local-dependency-error",
@@ -451,7 +477,8 @@ def initialize_local_asr() -> dict[str, Any]:
                     warmup_audio = np.zeros(samples, dtype=np.float32)
                     warmup_started = time.perf_counter()
                     try:
-                        session.run(warmup_audio)
+                        with _suppress_native_output():
+                            session.run(warmup_audio)
                     except Exception as exc:
                         raise _ASRError(
                             "asr/local-warmup-error",
@@ -513,12 +540,13 @@ def transcribe_audio_local(audio_path: str | Path) -> dict[str, Any]:
         path, audio, duration_ms = _load_local_audio(audio_path)
         local_config = config["local"]
         with _LOCAL_CPP_INFERENCE_LOCK:
-            result = _LOCAL_CPP_SESSION.run(
-                audio,
-                language=local_config["language"],
-                prompt=local_config["prompt"] or None,
-                vocabulary=local_config["vocabulary"] or None,
-            )
+            with _suppress_native_output():
+                result = _LOCAL_CPP_SESSION.run(
+                    audio,
+                    language=local_config["language"],
+                    prompt=local_config["prompt"] or None,
+                    vocabulary=local_config["vocabulary"] or None,
+                )
 
         text = getattr(result, "text", None)
         if not isinstance(text, str):
