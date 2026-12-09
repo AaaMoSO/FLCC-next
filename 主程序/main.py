@@ -39,7 +39,12 @@ if mode == "1":
             print("没有识别到文字，请重新输入。")
             continue
 
-        task_result = run_task(task_text)
+        try:
+            task_result = run_task(task_text)
+        except Exception as exc:
+            print(f"任务执行失败：{type(exc).__name__}: {exc}")
+            continue
+
         print(f"本轮耗时：|LLM调用: {task_result['耗时毫秒']['规划LLM']} ms|共执行 {task_result['执行步数']} 步|")
         print(f"规划用量：|输入：{task_result['用量']['规划']['输入token']}|输出：{task_result['用量']['规划']['输出token']}|缓存命中：{task_result['用量']['规划']['缓存命中率']}|")
         print(f"定位用量：|输入：{task_result['用量']['二次定位']['输入token']}|输出：{task_result['用量']['二次定位']['输出token']}|缓存命中：{task_result['用量']['二次定位']['缓存命中率']}|")
@@ -52,7 +57,12 @@ if mode == "2":
         if task.upper() == 'R':
             region_selection()
             continue
-        task_result = run_task(task)
+        try:
+            task_result = run_task(task)
+        except Exception as exc:
+            print(f"任务执行失败：{type(exc).__name__}: {exc}")
+            continue
+
         print(f"本轮耗时：|LLM调用: {task_result['耗时毫秒']['规划LLM']} ms|共执行 {task_result['执行步数']} 步|")
         print(f"规划用量：|输入：{task_result['用量']['规划']['输入token']}|输出：{task_result['用量']['规划']['输出token']}|缓存命中：{task_result['用量']['规划']['缓存命中率']}|")
         print(f"定位用量：|输入：{task_result['用量']['二次定位']['输入token']}|输出：{task_result['用量']['二次定位']['输出token']}|缓存命中：{task_result['用量']['二次定位']['缓存命中率']}|")

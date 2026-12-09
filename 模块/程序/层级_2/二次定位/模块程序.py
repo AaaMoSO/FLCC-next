@@ -26,7 +26,7 @@ __all__ = ["refine_relative"]
 
 _BASE_CONFIG_PATH = Path(__file__).with_name("基础配置.json")
 _PRIORITY_CONFIG_PATH = Path(__file__).with_name("优先配置.json")
-_CALL_ATTEMPTS = 2
+_CALL_ATTEMPTS = 3
 
 
 def _load_config() -> dict[str, Any]:
@@ -81,12 +81,18 @@ def _validate_target_feature(target_feature: Any) -> str:
 def _composite_prompt(side: int, target_feature: str) -> str:
     return (
         "你是一个屏幕目标定位器。\n\n"
-        f"图中包含四个相同的 {target_feature}，它们可能以不同角度出现，"
-        "但形状完全一致。请找出这四个控件的中心。\n\n"
+        "整张图按 2×2 分为左上、右上、左下、右下四个象限，"
+        "每个象限中各有一个相同的目标控件。\n\n"
+        f"目标控件外观：{target_feature}。\n"
+        "四个控件可能以不同角度出现，但形状完全一致。"
+        "请找出每个象限中该控件的中心。\n\n"
         "只返回 JSON：\n"
         '{"targets":[[x1,y1],[x2,y2],[x3,y3],[x4,y4]]}\n\n'
         f"x 和 y 相对于整张 {side}×{side} 图片，左上角为 [0,0]，"
-        "右下角为 [1,1]。必须返回四个点，不要输出其他字段。"
+        "右下角为 [1,1]。\n"
+        "必须返回四个点，并且必须分别落在左上、右上、左下、右下四个象限，"
+        "每个象限恰好一个点。不要把多个点放在同一个象限。"
+        "不要输出其他字段。"
     )
 
 
@@ -144,19 +150,34 @@ def _request_targets(
     composite_path: Path,
     reasoning_effort: str,
 ) -> tuple[list[tuple[float, float]], dict[str, int | float]]:
-    last_error: Exception | None = None
-    for _ in range(_CALL_ATTEMPTS):
-        try:
-            prompt = Prompt_stitching([prompt_text, composite_path])
-            response = call_LLM(
-                prompt,
-                reasoning_effort=reasoning_effort,
-                json_mode=True,
-            )
-            return _read_targets(response), get_token_usage(response)
-        except Exception as exc:
-            last_error = exc
-    raise RuntimeError(f"拼接图局部 LLM 定位失败：{last_error}") from last_error
+    prompt = Prompt_stitching([prompt_text, composite_path])
+    response = call_LLM(
+        prompt,
+        reasoning_effort=reasoning_effort,
+        json_mode=True,
+    )
+    return _read_targets(response), get_token_usage(response)
+
+
+def _aggregate_usage(
+    usages: list[dict[str, int | float]],
+) -> dict[str, int | float]:
+    total_input = sum(int(usage["输入token"]) for usage in usages)
+    total_output = sum(int(usage["输出token"]) for usage in usages)
+    cached_tokens = sum(
+        float(usage["输入token"]) * float(usage["缓存命中率"]) / 100
+        for usage in usages
+    )
+    cache_hit_rate = (
+        round(cached_tokens / total_input * 100, 1)
+        if total_input
+        else 0.0
+    )
+    return {
+        "输入token": total_input,
+        "输出token": total_output,
+        "缓存命中率": cache_hit_rate,
+    }
 
 
 def _tile_to_original(
@@ -257,18 +278,32 @@ def _refine_relative_with_usage(
     side = crop_size * 2
     prompt_text = _composite_prompt(side, feature)
 
+    last_error: Exception | None = None
+    usages: list[dict[str, int | float]] = []
     with TemporaryDirectory(prefix="flcc-refine-") as temp_dir:
         composite_path = Path(temp_dir) / "composite.png"
         composite.save(composite_path)
-        points, usage = _request_targets(
-            prompt_text,
-            composite_path,
-            config["reasoning_effort"],
-        )
+        for _ in range(_CALL_ATTEMPTS):
+            try:
+                points, usage = _request_targets(
+                    prompt_text,
+                    composite_path,
+                    config["reasoning_effort"],
+                )
+                usages.append(usage)
+                mapped = _map_targets(points, crop_size, left, top)
+            except Exception as exc:
+                last_error = exc
+                continue
+            final_x, final_y = _robust_center(mapped)
+            return (
+                [final_x / width, final_y / height],
+                _aggregate_usage(usages),
+            )
 
-    mapped = _map_targets(points, crop_size, left, top)
-    final_x, final_y = _robust_center(mapped)
-    return [final_x / width, final_y / height], usage
+    raise RuntimeError(
+        f"拼接图局部 LLM 定位失败：{last_error}"
+    ) from last_error
 
 
 def refine_relative(
