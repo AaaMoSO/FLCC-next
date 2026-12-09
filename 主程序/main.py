@@ -5,52 +5,54 @@ ROOT = Path(__file__).resolve().parents[1]   # main.py 在 ROOT/主程序/ 下
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from 模块.程序.层级_1.LLM调用.模块程序 import call_LLM, Prompt_stitching,get_token_usage
-from 模块.程序.层级_1.变量计时器.模块程序 import start_timing, stop_timing
 from 模块.程序.层级_1.区域框选.模块程序 import region_selection
-from 模块.程序.层级_1.选区截图.模块程序 import region_screenshot
-from 模块.程序.层级_1.图片处理.模块程序 import resize_image
-
-from 模块.程序.层级_2.工具调用.模块程序 import run_step
-
-from 模块.程序.层级_3.二次定位调度.模块程序 import refine_steps
+from 模块.程序.层级_1.语音录制.模块程序 import record_audio
+from 模块.程序.层级_1.ASR调用.模块程序 import transcribe_audio
+#——————————————————————————————————————————————————————————————————————#
+#——————————————————————————————————————————————————————————————————————#
+#——————————————————————————————————————————————————————————————————————#
+from 模块.程序.层级_4.任务执行.模块程序 import run_task
 
 PROMPT_DIR = Path(__file__).resolve().parent / "提示词"
 
 region_selection()  # 选择区域
-while True:
-    print("请发布任务（输入'E'退出，输入'R'重新选择区域）：")
-    task = input("任务>>>")
-    if task.upper() == 'E':
-        break
-    if task.upper() == 'R':
-        region_selection()
-        continue
-    LLM_timer = start_timing()  # 开始计时
-    screenshot_path = region_screenshot()  # 截图
-    prompt = Prompt_stitching([
-        PROMPT_DIR / "01_角色与任务.md",
-        PROMPT_DIR / "02_工具协议.md",
-        PROMPT_DIR / "03_输出格式.md",
-        PROMPT_DIR / "04_执行规则.md",
-        "以下是当前选区截图，请结合截图和用户任务规划操作步骤。",
-        resize_image(screenshot_path,120),  # 调用图片处理模块
-        f"用户任务：{task}",
-    ])  # 拼接提示词
-    LLM_response = call_LLM(prompt, json_mode=True)  # 调用LLM
-    steps = LLM_response['choices'][0]['message']['content']['steps']# 调用LLM
-    refine_relation=LLM_response['choices'][0]['message']['content']['refine_relative']  # 获取二次定位目录
-    refine_relation = refine_steps(steps, refine_relation)  # 调用二次定位
-    steps = refine_relation['steps']  # 获取二次定位后的步骤
-    token_usage = get_token_usage(LLM_response)  # 获取token使用情况
-    LLM_timer = stop_timing(LLM_timer)  # 停止计时
-    count_steps = 0
-    for step in steps:
-        execution_result = run_step(step)
-        if execution_result['ok'] == False:
-            print(f"第{count_steps + 1}步执行失败：{execution_result['error']}")
+mode=input("请选择模式（输入数字）：\n1. 语音输入\n2. 打字输入\n>>>")
+if mode == "1":
+    while True:
+        print("请发布任务（输入'离开'退出，输入'选区'重新选择区域）：")
+        audio_path = record_audio()
+        asr_result = transcribe_audio(audio_path)
+        if not asr_result.get("ok"):
+            error = asr_result.get("error") or {}
+            print(f"语音识别失败：{error.get('code', 'unknown')} {error.get('message', '')}")
+            continue
+
+        task_text = str(asr_result.get("data", {}).get("text", "")).strip()
+        print(f"任务>>>{task_text}")
+        command = task_text.strip("。.!！?？,，")
+        if command == "离开":
             break
-        count_steps += 1
-    print(f"本轮耗时：|LLM调用: {LLM_timer} ms|共执行 {count_steps} 步|二次定位{refine_relation['二次定位次数']}|")
-    print(f"规划用量：|输入：{token_usage['输入token']}|输出：{token_usage['输出token']}|缓存命中：{token_usage['缓存命中率']}|")
-    print(f"定位用量：|输入：{refine_relation['输入token']}|输出：{refine_relation['输出token']}|缓存命中：{refine_relation['缓存命中率']}|")
+        if command == "选区":
+            region_selection()
+            continue
+        if not task_text:
+            print("没有识别到文字，请重新输入。")
+            continue
+
+        task_result = run_task(task_text)
+        print(f"本轮耗时：|LLM调用: {task_result['耗时毫秒']['规划LLM']} ms|共执行 {task_result['执行步数']} 步|")
+        print(f"规划用量：|输入：{task_result['用量']['规划']['输入token']}|输出：{task_result['用量']['规划']['输出token']}|缓存命中：{task_result['用量']['规划']['缓存命中率']}|")
+        print(f"定位用量：|输入：{task_result['用量']['二次定位']['输入token']}|输出：{task_result['用量']['二次定位']['输出token']}|缓存命中：{task_result['用量']['二次定位']['缓存命中率']}|")
+if mode == "2":
+    while True:
+        print("请发布任务（输入'E'退出，输入'R'重新选择区域）：")
+        task = input("任务>>>")
+        if task.upper() == 'E':
+            break
+        if task.upper() == 'R':
+            region_selection()
+            continue
+        task_result = run_task(task)
+        print(f"本轮耗时：|LLM调用: {task_result['耗时毫秒']['规划LLM']} ms|共执行 {task_result['执行步数']} 步|")
+        print(f"规划用量：|输入：{task_result['用量']['规划']['输入token']}|输出：{task_result['用量']['规划']['输出token']}|缓存命中：{task_result['用量']['规划']['缓存命中率']}|")
+        print(f"定位用量：|输入：{task_result['用量']['二次定位']['输入token']}|输出：{task_result['用量']['二次定位']['输出token']}|缓存命中：{task_result['用量']['二次定位']['缓存命中率']}|")
