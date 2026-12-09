@@ -1,4 +1,4 @@
-"""语音转文字模块。
+"""ASR 调用模块。
 
 公开函数 ``transcribe_audio`` 接收一个本地音频文件，调用 DeepSeek 云端
 语音识别接口并返回转写文本。
@@ -65,7 +65,7 @@ def _load_config() -> dict[str, Any]:
     except (OSError, json.JSONDecodeError) as exc:
         raise _ASRError(
             "asr/config-error",
-            f"无法读取语音转文字配置：{config_path}",
+            f"无法读取 ASR 调用配置：{config_path}",
         ) from exc
 
     if not isinstance(config, dict):
@@ -251,7 +251,7 @@ def transcribe_audio(audio_path: str | Path) -> dict[str, Any]:
         config = _load_config()
         path, mime_type = _validate_audio(audio_path)
         if not config["api_key"]:
-            return _fail("asr/missing-api-key", "语音转文字 api_key 未配置")
+            return _fail("asr/missing-api-key", "ASR 调用 api_key 未配置")
 
         last_error: dict[str, Any] | None = None
         for attempt in range(1, config["max_attempts"] + 1):
