@@ -1,21 +1,28 @@
 """ASR 调用模块。
 
-公开函数 ``transcribe_audio`` 接收一个本地音频文件，调用 DeepSeek 云端
-语音识别接口并返回转写文本。
+公开三个函数：线上 DeepSeek ASR、本地初始化、本地 transcribe.cpp 推理。
+本地模型由初始化函数加载并常驻，推理函数只负责调用已初始化的模型。
 """
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import requests
 import soundfile as sf
+from scipy.signal import resample_poly
 
-__all__ = ["transcribe_audio"]
+__all__ = [
+    "initialize_local_asr",
+    "transcribe_audio_local",
+    "transcribe_audio_remote",
+]
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _BASE_CONFIG_PATH = _MODULE_DIR / "基础配置.json"
@@ -34,23 +41,12 @@ _WAV_SAMPLE_RATES = {
 }
 _RETRY_STATUS_CODES = {429, 503, 504}
 
-_LOCAL_MODEL: Any | None = None
-_LOCAL_MODEL_SIGNATURE: tuple[Any, ...] | None = None
-_LOCAL_MODEL_LOCK = threading.Lock()
-_LOCAL_INFERENCE_LOCK = threading.Lock()
-
-_LANGUAGE_ALIASES = {
-    "zh": "Chinese",
-    "chinese": "Chinese",
-    "en": "English",
-    "english": "English",
-    "yue": "Cantonese",
-    "cantonese": "Cantonese",
-    "ja": "Japanese",
-    "japanese": "Japanese",
-    "ko": "Korean",
-    "korean": "Korean",
-}
+_LOCAL_CPP_MODEL: Any | None = None
+_LOCAL_CPP_SESSION: Any | None = None
+_LOCAL_CPP_INFO: dict[str, Any] | None = None
+_LOCAL_DLL_HANDLE: Any | None = None
+_LOCAL_CPP_LOCK = threading.Lock()
+_LOCAL_CPP_INFERENCE_LOCK = threading.Lock()
 
 
 class _ASRError(Exception):
@@ -154,50 +150,58 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(local_model, str) or not local_model.strip():
         raise _ASRError("asr/invalid-config", "local.model 必须是非空字符串")
 
-    local_device_map = local_config.get("device_map", "auto")
-    if not isinstance(local_device_map, str) or not local_device_map.strip():
-        raise _ASRError("asr/invalid-config", "local.device_map 必须是非空字符串")
+    local_library = local_config.get("library")
+    if not isinstance(local_library, str) or not local_library.strip():
+        raise _ASRError("asr/invalid-config", "local.library 必须是非空字符串")
 
-    local_dtype = local_config.get("dtype", "auto")
-    if (
-        not isinstance(local_dtype, str)
-        or local_dtype.strip().lower()
-        not in {"auto", "float16", "bfloat16", "float32"}
-    ):
-        raise _ASRError(
-            "asr/invalid-config",
-            "local.dtype 必须是 auto、float16、bfloat16 或 float32",
-        )
+    local_backend = local_config.get("backend", "vulkan")
+    if not isinstance(local_backend, str) or not local_backend.strip():
+        raise _ASRError("asr/invalid-config", "local.backend 必须是非空字符串")
+
+    local_device_match = local_config.get("device_match", "")
+    if not isinstance(local_device_match, str):
+        raise _ASRError("asr/invalid-config", "local.device_match 必须是字符串")
 
     local_language = local_config.get("language")
     if local_language is not None and not isinstance(local_language, str):
         raise _ASRError("asr/invalid-config", "local.language 必须是字符串或 null")
 
-    local_context = local_config.get("context", "")
-    if not isinstance(local_context, str):
-        raise _ASRError("asr/invalid-config", "local.context 必须是字符串")
+    local_prompt = local_config.get("prompt", "")
+    if not isinstance(local_prompt, str):
+        raise _ASRError("asr/invalid-config", "local.prompt 必须是字符串")
 
-    local_max_new_tokens = local_config.get("max_new_tokens", 512)
+    local_vocabulary = local_config.get("vocabulary", [])
+    if not isinstance(local_vocabulary, list):
+        raise _ASRError("asr/invalid-config", "local.vocabulary 必须是字符串数组")
+    for index, term in enumerate(local_vocabulary):
+        if not isinstance(term, str) or not term.strip():
+            raise _ASRError(
+                "asr/invalid-config",
+                f"local.vocabulary[{index}] 必须是非空字符串",
+            )
+
+    local_warmup = local_config.get("warmup", True)
+    if not isinstance(local_warmup, bool):
+        raise _ASRError("asr/invalid-config", "local.warmup 必须是布尔值")
+
+    local_warmup_seconds = local_config.get("warmup_seconds", 1.0)
     if (
-        isinstance(local_max_new_tokens, bool)
-        or not isinstance(local_max_new_tokens, int)
-        or local_max_new_tokens < 1
+        isinstance(local_warmup_seconds, bool)
+        or not isinstance(local_warmup_seconds, (int, float))
+        or local_warmup_seconds <= 0
     ):
         raise _ASRError(
             "asr/invalid-config",
-            "local.max_new_tokens 必须是大于等于 1 的整数",
+            "local.warmup_seconds 必须是大于 0 的数字",
         )
 
-    local_max_batch_size = local_config.get("max_inference_batch_size", 4)
+    local_n_threads = local_config.get("n_threads", 0)
     if (
-        isinstance(local_max_batch_size, bool)
-        or not isinstance(local_max_batch_size, int)
-        or local_max_batch_size < 1
+        isinstance(local_n_threads, bool)
+        or not isinstance(local_n_threads, int)
+        or local_n_threads < 0
     ):
-        raise _ASRError(
-            "asr/invalid-config",
-            "local.max_inference_batch_size 必须是大于等于 1 的整数",
-        )
+        raise _ASRError("asr/invalid-config", "local.n_threads 必须是大于等于 0 的整数")
 
     return {
         "api_url": api_url.strip(),
@@ -209,16 +213,19 @@ def _load_config() -> dict[str, Any]:
         "backend": backend.strip().lower(),
         "local": {
             "model": local_model.strip(),
-            "device_map": local_device_map.strip(),
-            "dtype": local_dtype.strip().lower(),
+            "library": local_library.strip(),
+            "backend": local_backend.strip().lower(),
+            "device_match": local_device_match.strip(),
             "language": (
                 local_language.strip()
                 if isinstance(local_language, str) and local_language.strip()
                 else None
             ),
-            "context": local_context,
-            "max_new_tokens": local_max_new_tokens,
-            "max_inference_batch_size": local_max_batch_size,
+            "prompt": local_prompt,
+            "vocabulary": [term.strip() for term in local_vocabulary],
+            "warmup": local_warmup,
+            "warmup_seconds": float(local_warmup_seconds),
+            "n_threads": local_n_threads,
         },
     }
 
@@ -324,178 +331,225 @@ def _parse_success(response: requests.Response) -> dict[str, Any]:
     })
 
 
-def _normalize_language(value: str | None) -> str | None:
-    if not value:
-        return None
-    text = value.strip()
-    if not text:
-        return None
-    return _LANGUAGE_ALIASES.get(text.lower(), text)
-
-
-def _resolve_torch_dtype(torch_module: Any, dtype_name: str, device_map: str) -> Any:
-    if dtype_name == "auto":
-        if device_map.strip().lower() != "cpu" and torch_module.cuda.is_available():
-            return torch_module.float16
-        return torch_module.float32
-    return {
-        "float16": torch_module.float16,
-        "bfloat16": torch_module.bfloat16,
-        "float32": torch_module.float32,
-    }[dtype_name]
-
-
-def _local_model_signature(local_config: dict[str, Any]) -> tuple[Any, ...]:
-    return (
-        local_config["model"],
-        local_config["device_map"],
-        local_config["dtype"],
-        local_config["max_new_tokens"],
-        local_config["max_inference_batch_size"],
-    )
-
-
-def _create_local_model(local_config: dict[str, Any]) -> Any:
-    try:
-        import torch
-        from qwen_asr import Qwen3ASRModel
-    except Exception as exc:
-        raise _ASRError(
-            "asr/local-dependency-error",
-            "本地 ASR 依赖未安装或无法导入："
-            f"{type(exc).__name__}: {exc}",
-        ) from exc
-
-    device_map = local_config["device_map"]
-    if device_map == "auto" and not torch.cuda.is_available():
-        device_map = "cpu"
-    dtype = _resolve_torch_dtype(torch, local_config["dtype"], device_map)
-
-    try:
-        return Qwen3ASRModel.from_pretrained(
-            local_config["model"],
-            device_map=device_map,
-            dtype=dtype,
-            max_inference_batch_size=local_config["max_inference_batch_size"],
-            max_new_tokens=local_config["max_new_tokens"],
-        )
-    except Exception as exc:
-        raise _ASRError(
-            "asr/local-model-error",
-            f"加载本地 ASR 模型失败：{type(exc).__name__}: {exc}",
-        ) from exc
-
-
-def _get_local_model(local_config: dict[str, Any]) -> Any:
-    global _LOCAL_MODEL, _LOCAL_MODEL_SIGNATURE
-
-    signature = _local_model_signature(local_config)
-    with _LOCAL_MODEL_LOCK:
-        if _LOCAL_MODEL is not None and _LOCAL_MODEL_SIGNATURE == signature:
-            return _LOCAL_MODEL
-
-        model = _create_local_model(local_config)
-        _LOCAL_MODEL = model
-        _LOCAL_MODEL_SIGNATURE = signature
-        return model
-
-
-def _validate_local_audio(audio_path: str | Path) -> tuple[Path, int]:
+def _load_local_audio(audio_path: str | Path) -> tuple[Path, "np.ndarray", int]:
     path = Path(audio_path).expanduser()
     if not path.is_absolute():
         path = (Path.cwd() / path).resolve()
     if not path.is_file():
         raise _ASRError("asr/file-not-found", f"音频文件不存在：{path}")
     try:
-        info = sf.info(path)
+        with sf.SoundFile(path) as audio_file:
+            sample_rate = int(audio_file.samplerate)
+            audio = audio_file.read(dtype="float32", always_2d=False)
     except Exception as exc:
         raise _ASRError(
             "asr/invalid-audio",
-            f"无法识别音频格式：{type(exc).__name__}: {exc}",
-        ) from exc
-    if not info.duration or float(info.duration) <= 0:
-        raise _ASRError("asr/invalid-audio", "音频时长必须大于 0")
-    return path, int(round(float(info.duration) * 1000))
-
-
-def _transcribe_local(
-    audio_path: str | Path,
-    config: dict[str, Any],
-    started: float,
-) -> dict[str, Any]:
-    path, duration_ms = _validate_local_audio(audio_path)
-    local_config = config["local"]
-    model = _get_local_model(local_config)
-    language = _normalize_language(local_config["language"])
-
-    try:
-        with _LOCAL_INFERENCE_LOCK:
-            results = model.transcribe(
-                str(path),
-                context=local_config["context"],
-                language=language,
-            )
-    except Exception as exc:
-        raise _ASRError(
-            "asr/local-inference-error",
-            f"本地 ASR 识别失败：{type(exc).__name__}: {exc}",
+            f"无法读取音频文件：{type(exc).__name__}: {exc}",
         ) from exc
 
-    if not isinstance(results, list) or not results:
-        raise _ASRError("asr/local-inference-error", "本地 ASR 未返回识别结果")
-
-    item = results[0]
-    text = getattr(item, "text", None)
-    if not isinstance(text, str):
-        raise _ASRError("asr/local-inference-error", "本地 ASR 返回结果缺少 text")
-
-    return _ok({
-        "text": text,
-        "request_id": None,
-        "duration_ms": duration_ms,
-        "empty": text.strip() == "",
-        "language": getattr(item, "language", ""),
-        "backend": "local",
-        "model": local_config["model"],
-        "耗时毫秒": round((time.perf_counter() - started) * 1000, 1),
-    })
+    if audio.ndim > 1:
+        audio = audio.mean(axis=1)
+    audio = np.asarray(audio, dtype=np.float32)
+    if audio.size == 0:
+        raise _ASRError("asr/invalid-audio", "音频为空")
+    if sample_rate != 16000:
+        divisor = __import__("math").gcd(sample_rate, 16000)
+        audio = resample_poly(
+            audio,
+            16000 // divisor,
+            sample_rate // divisor,
+        ).astype(np.float32)
+        sample_rate = 16000
+    duration_ms = int(round(audio.size / sample_rate * 1000))
+    return path, audio, duration_ms
 
 
-def transcribe_audio(
-    audio_path: str | Path,
-    backend: str | None = None,
-) -> dict[str, Any]:
-    """把本地音频文件转写为文字。
-
-    Args:
-        audio_path: 本地音频文件路径。
-        backend: 可选后端，必须是 ``remote`` 或 ``local``；省略时使用
-            配置中的 ``backend``。
+def initialize_local_asr() -> dict[str, Any]:
+    """加载本地 transcribe.cpp 模型和 Vulkan 后端并预热。
 
     Returns:
-        统一结果字典。成功时 ``data`` 包含 ``text``、``request_id``、
-        ``duration_ms``、``empty``、``backend`` 和 ``耗时毫秒``；失败时
-        ``ok=False``，``error`` 包含 ``code`` 和 ``message``。
+        统一结果字典。成功时 ``data`` 包含模型、后端、设备和加载耗时；
+        重复调用会直接返回已初始化的模型信息。
+    """
+    global _LOCAL_CPP_MODEL, _LOCAL_CPP_SESSION, _LOCAL_CPP_INFO, _LOCAL_DLL_HANDLE
 
-    Raises:
-        不主动向调用方抛出预期网络、模型或 API 错误，统一在返回值中表达。
+    started = time.perf_counter()
+    try:
+        config = _load_config()
+        local_config = config["local"]
+
+        with _LOCAL_CPP_LOCK:
+            if _LOCAL_CPP_MODEL is not None and _LOCAL_CPP_SESSION is not None:
+                data = dict(_LOCAL_CPP_INFO or {})
+                data["cached"] = True
+                data["耗时毫秒"] = round((time.perf_counter() - started) * 1000, 1)
+                return _ok(data)
+
+            model_path = Path(local_config["model"]).expanduser()
+            library_path = Path(local_config["library"]).expanduser()
+            if not model_path.is_file():
+                raise _ASRError(
+                    "asr/local-model-error",
+                    f"本地 GGUF 模型不存在：{model_path}",
+                )
+            if not library_path.is_file():
+                raise _ASRError(
+                    "asr/local-library-error",
+                    f"transcribe.cpp 原生库不存在：{library_path}",
+                )
+
+            try:
+                _LOCAL_DLL_HANDLE = os.add_dll_directory(str(library_path.parent))
+            except (AttributeError, OSError):
+                _LOCAL_DLL_HANDLE = None
+            os.environ["TRANSCRIBE_LIBRARY"] = str(library_path.resolve())
+
+            try:
+                import transcribe_cpp
+            except Exception as exc:
+                raise _ASRError(
+                    "asr/local-dependency-error",
+                    f"无法导入 transcribe_cpp：{type(exc).__name__}: {exc}",
+                ) from exc
+
+            backend = local_config["backend"]
+            device = None
+            if backend == "vulkan":
+                candidates = [
+                    item for item in transcribe_cpp.backends()
+                    if getattr(item, "kind", "") == "vulkan"
+                ]
+                match = local_config["device_match"].lower()
+                if match:
+                    candidates = [
+                        item for item in candidates
+                        if match in str(getattr(item, "description", "")).lower()
+                    ]
+                if not candidates:
+                    raise _ASRError(
+                        "asr/local-device-error",
+                        "没有找到匹配的 Vulkan 设备："
+                        f"{local_config['device_match']!r}",
+                    )
+                device = candidates[0]
+
+            model = None
+            session = None
+            load_started = time.perf_counter()
+            try:
+                model = transcribe_cpp.Model(
+                    str(model_path),
+                    backend=backend,
+                    device=device,
+                )
+                session = model.session(n_threads=local_config["n_threads"])
+                load_ms = round((time.perf_counter() - load_started) * 1000, 1)
+
+                warmup_ms = 0.0
+                if local_config["warmup"]:
+                    samples = max(1600, int(16000 * local_config["warmup_seconds"]))
+                    warmup_audio = np.zeros(samples, dtype=np.float32)
+                    warmup_started = time.perf_counter()
+                    try:
+                        session.run(warmup_audio)
+                    except Exception as exc:
+                        raise _ASRError(
+                            "asr/local-warmup-error",
+                            f"本地 ASR 预热失败：{type(exc).__name__}: {exc}",
+                        ) from exc
+                    warmup_ms = round((time.perf_counter() - warmup_started) * 1000, 1)
+            except Exception:
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception:
+                        pass
+                if model is not None:
+                    try:
+                        model.close()
+                    except Exception:
+                        pass
+                raise
+
+            _LOCAL_CPP_MODEL = model
+            _LOCAL_CPP_SESSION = session
+            info = {
+                "model": str(model_path.resolve()),
+                "library": str(library_path.resolve()),
+                "backend": backend,
+                "device": str(getattr(device, "description", backend)),
+                "device_id": getattr(device, "device_id", None),
+                "model_load_ms": load_ms,
+                "warmup": local_config["warmup"],
+                "warmup_ms": warmup_ms,
+                "cached": False,
+                "耗时毫秒": round((time.perf_counter() - started) * 1000, 1),
+            }
+            _LOCAL_CPP_INFO = dict(info)
+            return _ok(info)
+    except _ASRError as exc:
+        return _fail(exc.code, exc.message)
+    except Exception as exc:
+        return _fail(
+            "asr/local-init-error",
+            f"{type(exc).__name__}: {exc}",
+        )
+
+
+def transcribe_audio_local(audio_path: str | Path) -> dict[str, Any]:
+    """使用已初始化的本地 transcribe.cpp 模型转写音频。
+
+    本函数不负责加载模型。必须先调用 ``initialize_local_asr``。
     """
     started = time.perf_counter()
     try:
         config = _load_config()
-        if backend is None:
-            effective_backend = config["backend"]
-        elif isinstance(backend, str) and backend.strip().lower() in {"remote", "local"}:
-            effective_backend = backend.strip().lower()
-        else:
+        if _LOCAL_CPP_SESSION is None:
             raise _ASRError(
-                "asr/invalid-backend",
-                "backend 必须是 remote 或 local",
+                "asr/local-not-initialized",
+                "本地 ASR 尚未初始化，请先调用 initialize_local_asr()",
             )
 
-        if effective_backend == "local":
-            return _transcribe_local(audio_path, config, started)
+        path, audio, duration_ms = _load_local_audio(audio_path)
+        local_config = config["local"]
+        with _LOCAL_CPP_INFERENCE_LOCK:
+            result = _LOCAL_CPP_SESSION.run(
+                audio,
+                language=local_config["language"],
+                prompt=local_config["prompt"] or None,
+                vocabulary=local_config["vocabulary"] or None,
+            )
 
+        text = getattr(result, "text", None)
+        if not isinstance(text, str):
+            raise _ASRError("asr/local-inference-error", "本地 ASR 返回结果缺少 text")
+
+        return _ok({
+            "text": text,
+            "request_id": None,
+            "duration_ms": duration_ms,
+            "empty": text.strip() == "",
+            "language": getattr(result, "language", ""),
+            "backend": "local",
+            "engine": "transcribe_cpp",
+            "model": local_config["model"],
+            "path": str(path),
+            "耗时毫秒": round((time.perf_counter() - started) * 1000, 1),
+        })
+    except _ASRError as exc:
+        return _fail(exc.code, exc.message)
+    except Exception as exc:
+        return _fail(
+            "asr/local-inference-error",
+            f"{type(exc).__name__}: {exc}",
+        )
+
+
+def transcribe_audio_remote(audio_path: str | Path) -> dict[str, Any]:
+    """调用 DeepSeek 云端 ASR 转写音频文件。"""
+    started = time.perf_counter()
+    try:
+        config = _load_config()
         path, mime_type = _validate_audio(audio_path)
         if not config["api_key"]:
             return _fail("asr/missing-api-key", "ASR 调用 api_key 未配置")
