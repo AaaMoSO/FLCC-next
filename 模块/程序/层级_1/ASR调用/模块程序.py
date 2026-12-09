@@ -335,7 +335,7 @@ def _normalize_language(value: str | None) -> str | None:
 
 def _resolve_torch_dtype(torch_module: Any, dtype_name: str, device_map: str) -> Any:
     if dtype_name == "auto":
-        if "cuda" in device_map and torch_module.cuda.is_available():
+        if device_map.strip().lower() != "cpu" and torch_module.cuda.is_available():
             return torch_module.float16
         return torch_module.float32
     return {

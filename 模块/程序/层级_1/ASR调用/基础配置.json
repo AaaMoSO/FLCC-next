@@ -7,7 +7,7 @@
   "max_attempts": 2,
   "retry_delay_ms": 1000,
   "local": {
-    "model": "Qwen/Qwen3-ASR-0.6B",
+    "model": "E:\\模型权重\\Qwen3ASR 0.6b",
     "device_map": "auto",
     "dtype": "auto",
     "language": null,
