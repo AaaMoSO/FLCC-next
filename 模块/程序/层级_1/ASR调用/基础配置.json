@@ -9,8 +9,7 @@
   "local": {
     "model": "E:\\模型权重\\Qwen3ASR 0.6b\\Qwen3-ASR-0.6B-Q4_K_M.gguf",
     "library": "E:\\模型权重\\transcribe.cpp-windows-vulkan-v0.6.0\\transcribe.dll",
-    "backend": "vulkan",
-    "device_match": "NVIDIA",
+    "cpu_mode": false,
     "language": null,
     "prompt": "",
     "vocabulary": [],

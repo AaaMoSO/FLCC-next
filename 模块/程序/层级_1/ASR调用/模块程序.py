@@ -1,7 +1,8 @@
 """ASR 调用模块。
 
 公开三个函数：线上 DeepSeek ASR、本地初始化、本地 transcribe.cpp 推理。
-本地模型由初始化函数加载并常驻，推理函数只负责调用已初始化的模型。
+本地模型由初始化函数按配置加载到 CPU 内存或自动选择的 GPU 显存并常驻，
+推理函数只负责调用已初始化的模型。
 """
 
 from __future__ import annotations
@@ -178,13 +179,9 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(local_library, str) or not local_library.strip():
         raise _ASRError("asr/invalid-config", "local.library 必须是非空字符串")
 
-    local_backend = local_config.get("backend", "vulkan")
-    if not isinstance(local_backend, str) or not local_backend.strip():
-        raise _ASRError("asr/invalid-config", "local.backend 必须是非空字符串")
-
-    local_device_match = local_config.get("device_match", "")
-    if not isinstance(local_device_match, str):
-        raise _ASRError("asr/invalid-config", "local.device_match 必须是字符串")
+    local_cpu_mode = local_config.get("cpu_mode", False)
+    if not isinstance(local_cpu_mode, bool):
+        raise _ASRError("asr/invalid-config", "local.cpu_mode 必须是布尔值")
 
     local_language = local_config.get("language")
     if local_language is not None and not isinstance(local_language, str):
@@ -238,8 +235,7 @@ def _load_config() -> dict[str, Any]:
         "local": {
             "model": local_model.strip(),
             "library": local_library.strip(),
-            "backend": local_backend.strip().lower(),
-            "device_match": local_device_match.strip(),
+            "cpu_mode": local_cpu_mode,
             "language": (
                 local_language.strip()
                 if isinstance(local_language, str) and local_language.strip()
@@ -388,8 +384,36 @@ def _load_local_audio(audio_path: str | Path) -> tuple[Path, "np.ndarray", int]:
     return path, audio, duration_ms
 
 
+def _list_gpu_devices(transcribe_cpp: Any) -> list[Any]:
+    """按离散 GPU 优先、空闲显存从大到小排列可用 GPU 设备。"""
+    devices: list[Any] = []
+    for item in transcribe_cpp.backends():
+        kind = str(getattr(item, "kind", "")).strip().lower()
+        device_type = str(getattr(item, "device_type", "")).strip().lower()
+        if not kind or kind == "cpu" or device_type == "cpu":
+            continue
+        devices.append(item)
+
+    def sort_key(item: Any) -> tuple[int, float, str]:
+        device_type = str(getattr(item, "device_type", "")).strip().lower()
+        type_priority = 0 if device_type == "gpu" else 1 if device_type == "igpu" else 2
+        memory_free = getattr(item, "memory_free", 0)
+        if not isinstance(memory_free, (int, float)):
+            memory_free = 0
+        return (
+            type_priority,
+            -float(memory_free),
+            str(getattr(item, "name", "")),
+        )
+
+    return sorted(devices, key=sort_key)
+
+
 def initialize_local_asr() -> dict[str, Any]:
-    """加载本地 transcribe.cpp 模型和 Vulkan 后端并预热。
+    """加载本地 transcribe.cpp 模型并预热。
+
+    ``local.cpu_mode`` 为 True 时使用 CPU 内存；为 False 时自动选择
+    可用 GPU 后端和设备并加载到显存。
 
     Returns:
         统一结果字典。成功时 ``data`` 包含模型、后端、设备和加载耗时；
@@ -438,37 +462,64 @@ def initialize_local_asr() -> dict[str, Any]:
                     f"无法导入 transcribe_cpp：{type(exc).__name__}: {exc}",
                 ) from exc
 
-            backend = local_config["backend"]
+            model = None
+            session = None
+            backend = None
             device = None
-            if backend == "vulkan":
-                candidates = [
-                    item for item in transcribe_cpp.backends()
-                    if getattr(item, "kind", "") == "vulkan"
-                ]
-                match = local_config["device_match"].lower()
-                if match:
-                    candidates = [
-                        item for item in candidates
-                        if match in str(getattr(item, "description", "")).lower()
-                    ]
+            load_started = time.perf_counter()
+
+            if local_config["cpu_mode"]:
+                backend = "cpu"
+                with _suppress_native_output():
+                    model = transcribe_cpp.Model(
+                        str(model_path),
+                        backend=backend,
+                        device=None,
+                    )
+            else:
+                candidates = _list_gpu_devices(transcribe_cpp)
                 if not candidates:
                     raise _ASRError(
                         "asr/local-device-error",
-                        "没有找到匹配的 Vulkan 设备："
-                        f"{local_config['device_match']!r}",
+                        "没有检测到可用 GPU；如需改用内存加载，请将 "
+                        "local.cpu_mode 设为 true",
                     )
-                device = candidates[0]
 
-            model = None
-            session = None
-            load_started = time.perf_counter()
+                load_errors: list[str] = []
+                for candidate in candidates:
+                    candidate_backend = str(getattr(candidate, "kind", "")).strip().lower()
+                    if not candidate_backend:
+                        continue
+                    try:
+                        with _suppress_native_output():
+                            model = transcribe_cpp.Model(
+                                str(model_path),
+                                backend=candidate_backend,
+                                device=candidate,
+                            )
+                    except Exception as exc:
+                        load_errors.append(
+                            f"{candidate_backend}/"
+                            f"{getattr(candidate, 'description', candidate)}: "
+                            f"{type(exc).__name__}: {exc}"
+                        )
+                        model = None
+                        continue
+                    backend = candidate_backend
+                    device = candidate
+                    break
+
+                if model is None:
+                    detail = "；".join(load_errors) if load_errors else "没有可用的 GPU 后端"
+                    raise _ASRError(
+                        "asr/local-device-error",
+                        f"GPU 模型加载失败：{detail}；如需改用内存加载，请将 "
+                        "local.cpu_mode 设为 true",
+                    )
+
             try:
-                model = transcribe_cpp.Model(
-                    str(model_path),
-                    backend=backend,
-                    device=device,
-                )
-                session = model.session(n_threads=local_config["n_threads"])
+                with _suppress_native_output():
+                    session = model.session(n_threads=local_config["n_threads"])
                 load_ms = round((time.perf_counter() - load_started) * 1000, 1)
 
                 warmup_ms = 0.0
@@ -503,9 +554,14 @@ def initialize_local_asr() -> dict[str, Any]:
             info = {
                 "model": str(model_path.resolve()),
                 "library": str(library_path.resolve()),
+                "cpu_mode": local_config["cpu_mode"],
                 "backend": backend,
-                "device": str(getattr(device, "description", backend)),
-                "device_id": getattr(device, "device_id", None),
+                "device": (
+                    "CPU"
+                    if local_config["cpu_mode"]
+                    else str(getattr(device, "description", backend))
+                ),
+                "device_id": None if device is None else getattr(device, "device_id", None),
                 "model_load_ms": load_ms,
                 "warmup": local_config["warmup"],
                 "warmup_ms": warmup_ms,
