@@ -1,11 +1,13 @@
 ﻿"""hy-4 flash调用模块。
 
 通过腾讯 TokenHub 的 OpenAI 兼容接口调用 ``hy4-flash``。
+配置字段与 ``Deepseekv4.1flash调用`` 模块保持一致。
 对外公开 ``call_hy4_flash``，直接返回完整的 API JSON 响应。
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -17,6 +19,7 @@ __all__ = ["call_hy4_flash"]
 _MODULE_DIR = Path(__file__).resolve().parent
 _BASE_CONFIG_PATH = _MODULE_DIR / "基础配置.json"
 _PRIORITY_CONFIG_PATH = _MODULE_DIR / "优先配置.json"
+_TIMEOUT_SECONDS = 120
 
 
 def _load_config() -> dict[str, Any]:
@@ -35,38 +38,106 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("hy-4 flash 配置根节点必须是 JSON 对象")
 
-    base_url = config.get("base_url")
-    if not isinstance(base_url, str) or not base_url.strip():
-        raise ValueError("base_url 必须是非空字符串")
+    required_string_fields = (
+        "api_url",
+        "api_protocol",
+        "model",
+        "reasoning_effort",
+        "image_detail",
+    )
+    invalid_fields = [
+        key
+        for key in required_string_fields
+        if not isinstance(config.get(key), str) or not config[key].strip()
+    ]
+    if invalid_fields:
+        raise ValueError(
+            "以下配置缺失或不是非空字符串：" + ", ".join(invalid_fields)
+        )
 
-    api_key = config.get("api_key")
-    if not isinstance(api_key, str) or not api_key.strip():
-        raise ValueError("api_key 必须是非空字符串")
+    api_key = config.get("api_key", "")
+    if not isinstance(api_key, str):
+        raise ValueError("api_key 必须是字符串")
 
-    model_name = config.get("model")
-    if not isinstance(model_name, str) or not model_name.strip():
-        raise ValueError("model 必须是非空字符串")
-
-    timeout_seconds = config.get("timeout_seconds", 120)
-    if (
-        isinstance(timeout_seconds, bool)
-        or not isinstance(timeout_seconds, (int, float))
-        or timeout_seconds <= 0
-    ):
-        raise ValueError("timeout_seconds 必须是大于 0 的数字")
+    json_mode = config.get("json_mode", False)
+    if not isinstance(json_mode, bool):
+        raise ValueError("json_mode 必须是布尔值")
 
     return {
-        "base_url": base_url.strip(),
+        "api_url": config["api_url"].strip(),
+        "api_protocol": config["api_protocol"].strip(),
         "api_key": api_key.strip(),
-        "model": model_name.strip(),
-        "timeout_seconds": float(timeout_seconds),
+        "model": config["model"].strip(),
+        "reasoning_effort": config["reasoning_effort"].strip(),
+        "image_detail": config["image_detail"].strip(),
+        "json_mode": json_mode,
     }
+
+
+def _apply_image_detail(
+    messages: list[dict[str, Any]],
+    image_detail: str,
+) -> list[dict[str, Any]]:
+    """给未显式指定 detail 的图片内容块补充配置中的图像质量。"""
+    prepared = copy.deepcopy(messages)
+    for message in prepared:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "image_url":
+                continue
+            image_value = block.get("image_url")
+            if isinstance(image_value, dict) and "detail" not in image_value:
+                image_value["detail"] = image_detail
+    return prepared
+
+
+def _parse_json_content(result: dict[str, Any]) -> dict[str, Any]:
+    """将 JSON 模式下模型返回的文本 content 解析为字典。"""
+    choices = result.get("choices")
+    if not isinstance(choices, list):
+        raise RuntimeError("JSON 模式已开启，但 API 响应缺少 choices 数组")
+
+    parsed_output = False
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            continue
+        content = message.get("content")
+        if isinstance(content, dict):
+            parsed_output = True
+            continue
+        if not isinstance(content, str):
+            continue
+        try:
+            parsed_content = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                "JSON 模式已开启，但模型输出无法解析为 JSON"
+            ) from exc
+        if not isinstance(parsed_content, dict):
+            raise RuntimeError("JSON 模式已开启，但模型输出不是 JSON 对象")
+        message["content"] = parsed_content
+        parsed_output = True
+
+    if not parsed_output:
+        raise RuntimeError("JSON 模式已开启，但响应中未找到可解析的模型输出内容")
+    return result
 
 
 def call_hy4_flash(
     messages: list[dict[str, Any]],
     *,
+    api_url: str | None = None,
+    api_protocol: str | None = None,
+    api_key: str | None = None,
     model: str | None = None,
+    reasoning_effort: str | None = None,
+    image_detail: str | None = None,
+    json_mode: bool | None = None,
     temperature: float | None = None,
     max_tokens: int | None = None,
     top_p: float | None = None,
@@ -78,16 +149,23 @@ def call_hy4_flash(
 
     Args:
         messages: OpenAI Chat Completions 格式的消息列表。
+        api_url: API 基础地址；默认读取配置。
+        api_protocol: API 协议；当前支持 ``openai-chat-completions``。
+        api_key: API Key；默认读取配置。
         model: 模型名；默认读取配置，当前为 ``hy4-flash``。
+        reasoning_effort: 推理等级；配置默认 ``none``，用于关闭思考。
+        image_detail: 图片细节等级；配置默认 ``high``。
+        json_mode: 是否启用 JSON 模式；默认读取配置。
         temperature: 采样温度；为 None 时使用服务端默认值。
         max_tokens: 最大输出 token 数；为 None 时使用服务端默认值。
         top_p: 核采样参数；为 None 时使用服务端默认值。
-        response_format: 响应格式，例如 ``{"type": "json_object"}``。
-        timeout: 请求超时秒数；为 None 时读取配置。
+        response_format: 响应格式；显式传入时优先于 json_mode。
+        timeout: 请求超时秒数；为 None 时使用模块默认值 120 秒。
         extra_body: 需要原样并入请求体的额外字段。
 
     Returns:
         API 返回的完整 JSON 对象，不额外包装 ``ok``、``data`` 或 ``error``。
+        JSON 模式开启时，``choices[*].message.content`` 会解析为字典。
 
     Raises:
         ValueError: 参数或配置不合法。
@@ -104,11 +182,65 @@ def call_hy4_flash(
             raise ValueError(f"messages 第 {index} 项缺少 content")
 
     config = _load_config()
-    model_name = model if model is not None else config["model"]
-    if not isinstance(model_name, str) or not model_name.strip():
-        raise ValueError("model 必须是非空字符串")
+    settings = {
+        "api_url": api_url if api_url is not None else config["api_url"],
+        "api_protocol": (
+            api_protocol
+            if api_protocol is not None
+            else config["api_protocol"]
+        ),
+        "api_key": api_key if api_key is not None else config["api_key"],
+        "model": model if model is not None else config["model"],
+        "reasoning_effort": (
+            reasoning_effort
+            if reasoning_effort is not None
+            else config["reasoning_effort"]
+        ),
+        "image_detail": (
+            image_detail
+            if image_detail is not None
+            else config["image_detail"]
+        ),
+        "json_mode": (
+            json_mode if json_mode is not None else config["json_mode"]
+        ),
+    }
 
-    effective_timeout = timeout if timeout is not None else config["timeout_seconds"]
+    required_string_fields = (
+        "api_url",
+        "api_protocol",
+        "model",
+        "reasoning_effort",
+        "image_detail",
+    )
+    invalid_fields = [
+        key
+        for key in required_string_fields
+        if not isinstance(settings[key], str) or not settings[key].strip()
+    ]
+    if invalid_fields:
+        raise ValueError(
+            "以下参数缺失或不是非空字符串：" + ", ".join(invalid_fields)
+        )
+    if not isinstance(settings["api_key"], str):
+        raise ValueError("api_key 必须是字符串")
+    if not isinstance(settings["json_mode"], bool):
+        raise ValueError("json_mode 必须是布尔值")
+
+    normalized_protocol = (
+        settings["api_protocol"].strip().lower().replace("_", "-")
+    )
+    if normalized_protocol not in {
+        "openai-chat-completions",
+        "openai-chat",
+        "chat-completions",
+    }:
+        raise ValueError(
+            "hy-4 flash 当前仅支持 openai-chat-completions 协议，"
+            f"实际为：{settings['api_protocol']!r}"
+        )
+
+    effective_timeout = timeout if timeout is not None else _TIMEOUT_SECONDS
     if (
         isinstance(effective_timeout, bool)
         or not isinstance(effective_timeout, (int, float))
@@ -122,8 +254,13 @@ def call_hy4_flash(
             raise ValueError("extra_body 必须是 JSON 对象")
         payload.update(extra_body)
 
-    payload["model"] = model_name.strip()
-    payload["messages"] = messages
+    prepared_messages = _apply_image_detail(
+        messages,
+        settings["image_detail"].strip(),
+    )
+    payload["model"] = settings["model"].strip()
+    payload["messages"] = prepared_messages
+    payload["reasoning_effort"] = settings["reasoning_effort"].strip()
 
     if temperature is not None:
         if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
@@ -144,17 +281,31 @@ def call_hy4_flash(
         if not isinstance(response_format, dict):
             raise ValueError("response_format 必须是 JSON 对象")
         payload["response_format"] = response_format
+    elif settings["json_mode"]:
+        payload["response_format"] = {"type": "json_object"}
 
-    request_url = config["base_url"].rstrip("/") + "/chat/completions"
+    base_url = settings["api_url"].strip().rstrip("/")
+    protocol_suffixes = ("/responses", "/chat/completions")
+    if base_url.endswith(protocol_suffixes):
+        raise ValueError(
+            "api_url 应只填写 API 基础地址，不要包含 /responses 或 "
+            "/chat/completions；协议端点会自动拼接"
+        )
+    request_url = base_url + "/chat/completions"
+
+    headers = {
+        "Accept": "application/json",
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "FLCC-next-hy4-flash/1.0",
+    }
+    effective_api_key = settings["api_key"].strip()
+    if effective_api_key:
+        headers["Authorization"] = f"Bearer {effective_api_key}"
+
     request = Request(
         request_url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Accept": "application/json",
-            "Authorization": f"Bearer {config['api_key']}",
-            "Content-Type": "application/json; charset=utf-8",
-            "User-Agent": "FLCC-next-hy4-flash/1.0",
-        },
+        headers=headers,
         method="POST",
     )
 
@@ -176,4 +327,6 @@ def call_hy4_flash(
         raise RuntimeError("hy-4 flash API 返回内容不是合法 JSON") from exc
     if not isinstance(result, dict):
         raise RuntimeError("hy-4 flash API 返回的 JSON 根节点必须是对象")
+    if settings["json_mode"]:
+        return _parse_json_content(result)
     return result

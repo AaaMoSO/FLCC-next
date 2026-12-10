@@ -1,6 +1,9 @@
-﻿{
-  "base_url": "https://tokenhub.tencentmaas.com/v1",
+{
+  "api_url": "https://tokenhub.tencentmaas.com/v1",
+  "api_protocol": "openai-chat-completions",
   "api_key": "",
   "model": "hy4-flash",
-  "timeout_seconds": 120
+  "reasoning_effort": "none",
+  "image_detail": "high",
+  "json_mode": false
 }
