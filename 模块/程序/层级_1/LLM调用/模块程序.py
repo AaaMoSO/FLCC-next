@@ -1,5 +1,6 @@
 """LLM 调用模块。
 
+默认使用 DeepSeek-V4.1-Flash（API 模型名 ``deepseek-flash``）。
 模块对外暴露 ``call_LLM``、``Prompt_stitching`` 和 ``get_token_usage``
 三个可调用函数。
 """
