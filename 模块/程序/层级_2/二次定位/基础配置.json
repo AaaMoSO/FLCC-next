@@ -1,4 +1,5 @@
 {
+  "local_mode": false,
   "crop_size": 84,
   "reasoning_effort": "none"
 }

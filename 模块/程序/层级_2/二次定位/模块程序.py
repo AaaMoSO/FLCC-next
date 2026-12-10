@@ -1,12 +1,16 @@
 """二次定位模块。
 
 公开函数 ``refine_relative`` 接收一次定位得到的相对坐标和目标控件特征，
-在当前选区截图中裁出小区域，将原图与三个旋转副本拼成 2×2 大图，
-一次 LLM 调用返回四个目标点，再映射回原图并做鲁棒融合。
+在当前选区截图中裁出小区域。默认使用 DeepSeek 旋转拼接四象限定位；
+``local_mode=True`` 时调用本地 Qwen3.5 2B 的 bbox_2d 输出，并把 bbox
+中心映射回完整截图相对坐标。本地模型必须由调用方预先通过
+``initialize_qwen35_2b()`` 加载。
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import json
 import math
 from pathlib import Path
@@ -20,6 +24,7 @@ from 模块.程序.层级_1.Deepseekv4_1flash调用.模块程序 import (
     call_LLM,
     get_token_usage,
 )
+from 模块.程序.层级_1.Qwen3_5_2B调用.模块程序 import call_qwen35_2b
 from 模块.程序.层级_1.选区截图.模块程序 import region_screenshot
 
 __all__ = ["refine_relative"]
@@ -44,6 +49,10 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("二次定位配置根节点必须是 JSON 对象")
 
+    local_mode = config.get("local_mode", False)
+    if not isinstance(local_mode, bool):
+        raise ValueError("local_mode 必须是布尔值")
+
     crop_size = config.get("crop_size")
     if isinstance(crop_size, bool) or not isinstance(crop_size, int) or crop_size < 2:
         raise ValueError("crop_size 必须是至少为 2 的整数")
@@ -53,6 +62,7 @@ def _load_config() -> dict[str, Any]:
         raise ValueError("reasoning_effort 必须是非空字符串")
 
     return {
+        "local_mode": local_mode,
         "crop_size": crop_size,
         "reasoning_effort": reasoning_effort.strip(),
     }
@@ -114,6 +124,126 @@ def _build_composite(crop: Image.Image) -> Image.Image:
     for tile, position in zip(tiles, positions):
         composite.paste(tile, position)
     return composite
+
+
+def _qwen_bbox_prompt(target_feature: str) -> str:
+    return (
+        "你是一个屏幕目标定位器。请定位图片中的目标控件。\n\n"
+        f"目标控件外观：{target_feature}。\n"
+        "控件可能很小，请仔细观察图片。\n\n"
+        "只返回一个 JSON 对象，格式为：\n"
+        '{"bbox_2d":[x1,y1,x2,y2]}\n\n'
+        "坐标使用 0 到 1000 的归一化坐标，左上角为 [0,0]，"
+        "右下角为 [1000,1000]。\n"
+        "bbox 必须紧密包围目标控件的可点击区域，不要输出其他字段。"
+    )
+
+
+def _parse_json_object(value: Any) -> Any:
+    if isinstance(value, dict):
+        return value
+    if not isinstance(value, str):
+        raise RuntimeError("Qwen 局部定位响应 content 不是 JSON 对象")
+    text = value.strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise RuntimeError("Qwen 局部定位输出不是合法 JSON") from exc
+    if not isinstance(parsed, (dict, list)):
+        raise RuntimeError("Qwen 局部定位输出不是 JSON 对象或数组")
+    return parsed
+
+
+def _extract_bbox_value(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        for key in ("bbox_2d", "bbox"):
+            if key in value:
+                bbox = value[key]
+                if isinstance(bbox, list) and len(bbox) == 4:
+                    return bbox
+        raise RuntimeError("Qwen 局部定位响应缺少 bbox_2d")
+    if isinstance(value, list):
+        if len(value) == 4 and all(
+            isinstance(item, (int, float)) and not isinstance(item, bool)
+            for item in value
+        ):
+            return value
+        for item in value:
+            if isinstance(item, dict):
+                for key in ("bbox_2d", "bbox"):
+                    bbox = item.get(key)
+                    if isinstance(bbox, list) and len(bbox) == 4:
+                        return bbox
+    raise RuntimeError("Qwen 局部定位响应中未找到四元素 bbox")
+
+
+def _read_qwen_bbox(response: Any) -> tuple[float, float]:
+    if not isinstance(response, dict):
+        raise RuntimeError("Qwen 局部定位响应不是 JSON 对象")
+    choices = response.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError("Qwen 局部定位响应缺少 choices")
+    message = choices[0].get("message") if isinstance(choices[0], dict) else None
+    content = message.get("content") if isinstance(message, dict) else None
+    parsed = _parse_json_object(content)
+    bbox = _extract_bbox_value(parsed)
+
+    numbers: list[float] = []
+    for value in bbox:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise RuntimeError("Qwen bbox 坐标必须是数字")
+        number = float(value)
+        if not math.isfinite(number):
+            raise RuntimeError("Qwen bbox 坐标必须是有限数字")
+        numbers.append(number)
+
+    if all(0.0 <= value <= 1.0 for value in numbers):
+        scale = 1.0
+    elif all(0.0 <= value <= 1000.0 for value in numbers):
+        scale = 1000.0
+    else:
+        raise RuntimeError("Qwen bbox 坐标必须位于 [0, 1000] 范围内")
+
+    x1, y1, x2, y2 = (value / scale for value in numbers)
+    left, right = sorted((x1, x2))
+    top, bottom = sorted((y1, y2))
+    return (left + right) / 2.0, (top + bottom) / 2.0
+
+
+def _request_qwen_bbox(
+    crop: Image.Image,
+    target_feature: str,
+) -> tuple[tuple[float, float], dict[str, int | float]]:
+    buffer = io.BytesIO()
+    crop.save(buffer, format="PNG")
+    image_url = (
+        "data:image/png;base64,"
+        + base64.b64encode(buffer.getvalue()).decode("ascii")
+    )
+    prompt = _qwen_bbox_prompt(target_feature)
+    response = call_qwen35_2b(
+        [{
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": image_url}},
+                {"type": "text", "text": prompt},
+            ],
+        }],
+        max_tokens=128,
+        temperature=0,
+        response_format={"type": "json_object"},
+        chat_template_kwargs={"enable_thinking": False},
+    )
+    return _read_qwen_bbox(response), get_token_usage(response)
+
+
 def _read_targets(response: Any) -> list[tuple[float, float]]:
     if not isinstance(response, dict):
         raise RuntimeError("局部定位响应不是 JSON 对象")
@@ -225,6 +355,8 @@ def _map_targets(
     if sorted(quadrants) != [0, 1, 2, 3]:
         raise RuntimeError(f"四个点没有分别落在四个象限：{quadrants}")
     return mapped
+
+
 def _distance(left: tuple[float, float], right: tuple[float, float]) -> float:
     return math.hypot(left[0] - right[0], left[1] - right[1])
 
@@ -250,11 +382,24 @@ def _robust_center(points: list[tuple[float, float]]) -> tuple[float, float]:
 def _refine_relative_with_usage(
     relative: list[float] | tuple[float, float],
     target_feature: str,
+    *,
+    local_mode: bool | None = None,
 ) -> tuple[list[float], dict[str, int | float]]:
-    """执行一次旋转拼接二次定位并返回新相对坐标和 token 汇总。"""
+    """执行一次二次定位并返回新相对坐标和 token 汇总。
+
+    ``local_mode`` 为 None 时读取本模块配置；True 时调用本地
+    Qwen3.5 2B bbox 接口，False 时使用 DeepSeek 旋转拼接定位。
+    本地模式不会自动加载模型，调用前必须先执行
+    ``initialize_qwen35_2b()``。
+    """
     relative_x, relative_y = _validate_relative(relative)
     feature = _validate_target_feature(target_feature)
     config = _load_config()
+    effective_local_mode = (
+        config["local_mode"] if local_mode is None else local_mode
+    )
+    if not isinstance(effective_local_mode, bool):
+        raise ValueError("local_mode 必须是布尔值或 None")
 
     screenshot_path = Path(region_screenshot())
     if not screenshot_path.is_file():
@@ -274,6 +419,28 @@ def _refine_relative_with_usage(
     left = max(0, min(left, width - crop_size))
     top = max(0, min(top, height - crop_size))
     crop = image.crop((left, top, left + crop_size, top + crop_size))
+
+    if effective_local_mode:
+        last_error: Exception | None = None
+        usages: list[dict[str, int | float]] = []
+        for _ in range(_CALL_ATTEMPTS):
+            try:
+                (local_x, local_y), usage = _request_qwen_bbox(crop, feature)
+                usages.append(usage)
+                mapped_x = left + local_x * crop.width
+                mapped_y = top + local_y * crop.height
+                return (
+                    [mapped_x / width, mapped_y / height],
+                    _aggregate_usage(usages),
+                )
+            except Exception as exc:
+                last_error = exc
+                continue
+        raise RuntimeError(
+            "Qwen 本地二次定位失败；请确认已调用 initialize_qwen35_2b()，"
+            f"且服务可用：{last_error}"
+        ) from last_error
+
     composite = _build_composite(crop)
     side = crop_size * 2
     prompt_text = _composite_prompt(side, feature)
@@ -309,7 +476,18 @@ def _refine_relative_with_usage(
 def refine_relative(
     relative: list[float] | tuple[float, float],
     target_feature: str,
+    *,
+    local_mode: bool | None = None,
 ) -> list[float]:
-    """对一次定位得到的相对坐标执行旋转拼接二次定位。"""
-    new_relative, _ = _refine_relative_with_usage(relative, target_feature)
+    """对一次定位得到的相对坐标执行二次定位。
+
+    local_mode 为 None 时使用本模块配置；True 时调用本地
+    Qwen3.5 2B，False 时调用 DeepSeek。本地模型需由调用方预先通过
+    ``initialize_qwen35_2b()`` 加载。
+    """
+    new_relative, _ = _refine_relative_with_usage(
+        relative,
+        target_feature,
+        local_mode=local_mode,
+    )
     return new_relative

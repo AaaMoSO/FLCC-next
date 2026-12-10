@@ -2,7 +2,8 @@
 
 公开函数 ``run_task`` 接收一个自然语言任务或结构化多模态任务内容，
 完成一次独立的桌面任务规划、二次定位和顺序执行，并返回结构化结果。
-模块内部不包含交互式输入、无限循环或区域框选界面。
+规划阶段可通过配置选择 DeepSeek 或 Hy-4 Flash；二次定位由下游模块选择
+DeepSeek 或本地 Qwen3.5 2B。模块内部不包含交互式输入、无限循环或区域框选界面。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from 模块.程序.层级_1.Deepseekv4_1flash调用.模块程序 import (
     call_LLM,
     get_token_usage,
 )
+from 模块.程序.层级_1.hy_4_flash调用.模块程序 import call_hy4_flash
 from 模块.程序.层级_1.选区截图.模块程序 import region_screenshot
 from 模块.程序.层级_1.图片处理.模块程序 import resize_image
 from 模块.程序.层级_1.变量计时器.模块程序 import start_timing, stop_timing
@@ -87,10 +89,18 @@ def _load_config() -> dict[str, Any]:
     if isinstance(max_steps, bool) or not isinstance(max_steps, int) or max_steps < 1:
         raise ValueError("max_steps 必须是大于等于 1 的整数")
 
+    planning_model = config.get("planning_model")
+    if not isinstance(planning_model, str):
+        raise ValueError("planning_model 必须是字符串")
+    planning_model = planning_model.strip().lower()
+    if planning_model not in {"deepseek", "hy4"}:
+        raise ValueError("planning_model 只能是 deepseek 或 hy4")
+
     return {
         "prompt_folder": folder,
         "planning_scale": planning_scale_value,
         "max_steps": max_steps,
+        "planning_model": planning_model,
     }
 
 
@@ -331,11 +341,19 @@ def run_task(task: str | list[dict[str, Any]]) -> dict[str, Any]:
 
     planning_start = start_timing()
     try:
-        response = call_LLM(prompt, json_mode=True)
+        if config["planning_model"] == "hy4":
+            response = call_hy4_flash(
+                [{"role": "user", "content": prompt}],
+                json_mode=True,
+            )
+        else:
+            response = call_LLM(prompt, json_mode=True)
         planning_usage = get_token_usage(response)
     except Exception as exc:
         raise RuntimeError(
-            f"任务规划 LLM 调用失败：{type(exc).__name__}: {exc}"
+            "任务规划 LLM 调用失败"
+            f"（planning_model={config['planning_model']}）："
+            f"{type(exc).__name__}: {exc}"
         ) from exc
     planning_ms = _elapsed_ms(planning_start)
 
@@ -430,6 +448,7 @@ def run_task(task: str | list[dict[str, Any]]) -> dict[str, Any]:
 
     return {
         "ok": failed_step is None,
+        "规划模型": config["planning_model"],
         "steps": steps,
         "refine_relative": refine_relative,
         "执行步数": successful_steps,

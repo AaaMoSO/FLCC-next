@@ -2,14 +2,17 @@
 
 公开函数 ``refine_steps`` 接收一次规划得到的 ``steps`` 和
 ``refine_relative`` 标注，并发执行所有需要二次定位的坐标字段，
-把结果填回新的 ``steps`` 副本，并返回全部二次定位 LLM 调用的 token 汇总和二次定位任务数。
+把结果填回新的 ``steps`` 副本。``local_mode=False`` 使用 DeepSeek，
+``local_mode=True`` 使用本地 Qwen3.5 2B；本地模型由调用方预先加载。
 """
 
 from __future__ import annotations
 
 import copy
+import json
 import math
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from 模块.程序.层级_2.二次定位.模块程序 import _refine_relative_with_usage
@@ -17,6 +20,30 @@ from 模块.程序.层级_2.二次定位.模块程序 import _refine_relative_wi
 __all__ = ["refine_steps"]
 
 _COORDINATE_FIELDS = {"relative", "from_relative", "to_relative"}
+_BASE_CONFIG_PATH = Path(__file__).with_name("基础配置.json")
+_PRIORITY_CONFIG_PATH = Path(__file__).with_name("优先配置.json")
+
+
+def _load_config() -> dict[str, Any]:
+    config_path = (
+        _PRIORITY_CONFIG_PATH
+        if _PRIORITY_CONFIG_PATH.exists()
+        else _BASE_CONFIG_PATH
+    )
+    try:
+        with config_path.open("r", encoding="utf-8-sig") as config_file:
+            config = json.load(config_file)
+    except (OSError, json.JSONDecodeError) as exc:
+        raise RuntimeError(f"无法读取二次定位调度配置：{config_path}") from exc
+
+    if not isinstance(config, dict):
+        raise ValueError("二次定位调度配置根节点必须是 JSON 对象")
+
+    local_mode = config.get("local_mode", False)
+    if not isinstance(local_mode, bool):
+        raise ValueError("local_mode 必须是布尔值")
+
+    return {"local_mode": local_mode}
 
 
 def _validate_steps(steps: Any) -> list[dict[str, Any]]:
@@ -96,12 +123,16 @@ def _tasks(steps: list[dict[str, Any]], refine_relative_field: Any) -> list[dict
                     "target_feature": feature.strip(),
                 })
     return tasks
+
+
 def _run_task(
     task: dict[str, Any],
+    local_mode: bool,
 ) -> tuple[list[float], dict[str, int | float]]:
     return _refine_relative_with_usage(
         task["relative"],
         task["target_feature"],
+        local_mode=local_mode,
     )
 
 
@@ -129,19 +160,21 @@ def _aggregate_usage(
 def refine_steps(
     steps: list[dict[str, Any]],
     refine_relative: list[dict[str, Any]],
+    *,
+    local_mode: bool | None = None,
 ) -> dict[str, Any]:
     """并发完成 refine_relative 中登记的全部二次定位任务。
 
     Args:
         steps: 一次规划得到的步骤数组。
-        refine_relative: 与 steps 配套的二次定位标注数组。每个元素是
-            一个字典，键为步骤索引，值为坐标字段名到目标控件特征的
-            字典。
+        refine_relative: 与 steps 配套的二次定位标注数组。
+        local_mode: 为 None 时读取本模块配置；True 使用本地
+            Qwen3.5 2B，False 使用 DeepSeek。
 
     Returns:
-        包含 ``steps``、``输入token``、``输出token`` 和 ``缓存命中率``
-        的字典。``steps`` 是深拷贝后的新列表，原参数不会被修改；
-        token 统计汇总全部二次定位 LLM 调用。
+        包含 ``steps``、``定位模式``、``输入token``、``输出token`` 和
+        ``缓存命中率`` 的字典。``steps`` 是深拷贝后的新列表，原参数不会
+        被修改；token 统计汇总全部二次定位 LLM 调用。
 
     Raises:
         ValueError: 输入结构、步骤索引、坐标字段或目标特征非法。
@@ -150,11 +183,18 @@ def refine_steps(
     validated_steps = _validate_steps(steps)
     if not isinstance(refine_relative, list):
         raise ValueError("refine_relative 必须是数组")
+    config = _load_config()
+    effective_local_mode = (
+        config["local_mode"] if local_mode is None else local_mode
+    )
+    if not isinstance(effective_local_mode, bool):
+        raise ValueError("local_mode 必须是布尔值或 None")
     tasks = _tasks(validated_steps, refine_relative)
     new_steps = copy.deepcopy(validated_steps)
     if not tasks:
         return {
             "steps": new_steps,
+            "定位模式": "local" if effective_local_mode else "deepseek",
             "输入token": 0,
             "输出token": 0,
             "缓存命中率": 0.0,
@@ -164,7 +204,10 @@ def refine_steps(
     results: list[tuple[list[float], dict[str, int | float]] | None] = [None] * len(tasks)
     errors: list[str] = []
     with ThreadPoolExecutor(max_workers=len(tasks)) as pool:
-        futures = [pool.submit(_run_task, task) for task in tasks]
+        futures = [
+            pool.submit(_run_task, task, effective_local_mode)
+            for task in tasks
+        ]
         for index, future in enumerate(futures):
             try:
                 results[index] = future.result()
@@ -189,6 +232,7 @@ def refine_steps(
     summary = _aggregate_usage(usages)
     return {
         "steps": new_steps,
+        "定位模式": "local" if effective_local_mode else "deepseek",
         "输入token": summary["输入token"],
         "输出token": summary["输出token"],
         "缓存命中率": summary["缓存命中率"],
