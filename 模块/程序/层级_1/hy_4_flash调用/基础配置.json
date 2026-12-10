@@ -1,0 +1,6 @@
+﻿{
+  "base_url": "https://tokenhub.tencentmaas.com/v1",
+  "api_key": "",
+  "model": "hy4-flash",
+  "timeout_seconds": 120
+}
