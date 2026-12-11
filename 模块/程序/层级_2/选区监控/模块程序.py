@@ -44,6 +44,10 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("选区监控配置根节点必须是 JSON 对象")
 
+    region_file = config.get("region_file")
+    if not isinstance(region_file, str) or not region_file.strip():
+        raise ValueError("region_file 必须是非空字符串")
+
     frame_interval_seconds = config.get("frame_interval_seconds")
     if (
         isinstance(frame_interval_seconds, bool)
@@ -96,6 +100,7 @@ def _load_config() -> dict[str, Any]:
         raise ValueError("audio_channels 必须是大于 0 的整数")
 
     return {
+        "region_file": region_file.strip(),
         "frame_interval_seconds": float(frame_interval_seconds),
         "idle_frame_count": idle_frame_count,
         "image_mean_change_threshold": float(image_mean_change_threshold),
@@ -201,13 +206,14 @@ def _sleep_to_next_frame(frame_start_timestamp: int, interval_seconds: float) ->
 
 
 def monitor_region(
-    region_file: str | Path,
-    enable_volume_detection: bool,
+    region_file: str | Path | None = None,
+    enable_volume_detection: bool = False,
 ) -> bool:
     """阻塞监控 region 选区，直到连续无图像和音量变化。
 
     Args:
-        region_file: region JSON 文件路径。
+        region_file: region JSON 文件路径；为 None 时使用配置中的
+            ``region_file``。
         enable_volume_detection: 是否监测默认扬声器的系统音频回环。
             False 时只比较图像，不会导入或打开 soundcard。
 
@@ -219,13 +225,16 @@ def monitor_region(
         FileNotFoundError: region 文件不存在。
         RuntimeError: 截图、音频设备或音频录制失败。
     """
-    if not isinstance(region_file, (str, Path)):
-        raise ValueError("region_file 必须是字符串或 Path")
+    if region_file is not None and not isinstance(region_file, (str, Path)):
+        raise ValueError("region_file 必须是字符串、Path 或 None")
     if not isinstance(enable_volume_detection, bool):
         raise ValueError("enable_volume_detection 必须是布尔值")
 
     config = _load_config()
-    region_path = Path(region_file).expanduser()
+    effective_region_file = (
+        region_file if region_file is not None else config["region_file"]
+    )
+    region_path = Path(effective_region_file).expanduser()
     if not region_path.is_absolute():
         region_path = (Path.cwd() / region_path).resolve()
     if not region_path.is_file():
