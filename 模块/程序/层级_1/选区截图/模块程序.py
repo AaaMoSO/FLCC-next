@@ -1,7 +1,7 @@
 """选区截图模块。
 
-模块对外只暴露 ``region_screenshot`` 一个可调用函数。它读取 region 文件，
-截取对应屏幕矩形并保存为图片，返回图片路径。
+模块对外暴露 ``region_screenshot`` 和 ``grab_region_image``。
+前者截取 region 选区并保存为图片；后者只在内存中返回 PIL 图片，不写磁盘。
 """
 
 from __future__ import annotations
@@ -12,9 +12,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PIL import ImageGrab
+from PIL import Image, ImageGrab
 
-__all__ = ["region_screenshot"]
+__all__ = ["region_screenshot", "grab_region_image"]
 
 _BASE_CONFIG_PATH = Path(__file__).with_name("基础配置.json")
 _PRIORITY_CONFIG_PATH = Path(__file__).with_name("优先配置.json")
@@ -144,6 +144,44 @@ def _resolve_output_folder(value: str | Path) -> Path:
     return folder
 
 
+def _capture_region(region: dict[str, int]) -> Image.Image:
+    """按 region 字典截取屏幕图像并返回内存中的 PIL 图片。"""
+    _enable_physical_pixels()
+    try:
+        return ImageGrab.grab(
+            bbox=(
+                region["left"],
+                region["top"],
+                region["left"] + region["width"],
+                region["top"] + region["height"],
+            ),
+            all_screens=True,
+        )
+    except Exception as exc:
+        raise RuntimeError(f"选区截图失败：{type(exc).__name__}: {exc}") from exc
+
+
+def grab_region_image(region_file: str | Path | None = None) -> Image.Image:
+    """截取 region 选区并返回内存图片，不写入磁盘。
+
+    Args:
+        region_file: region JSON 文件路径；省略时使用本模块配置。
+
+    Returns:
+        截取得到的 PIL 图片对象。
+
+    Raises:
+        ValueError: region 文件内容或配置非法。
+        FileNotFoundError: region 文件不存在。
+        RuntimeError: 配置读取或屏幕截图失败。
+    """
+    config = _load_config()
+    effective_region_file = (
+        region_file if region_file is not None else config["region_file"]
+    )
+    return _capture_region(_load_region(effective_region_file))
+
+
 def region_screenshot(
     region_file: str | Path | None = None,
     image_format: str | None = None,
@@ -175,19 +213,7 @@ def region_screenshot(
     region = _load_region(effective_region_file)
     folder = _resolve_output_folder(effective_folder)
 
-    _enable_physical_pixels()
-    try:
-        image = ImageGrab.grab(
-            bbox=(
-                region["left"],
-                region["top"],
-                region["left"] + region["width"],
-                region["top"] + region["height"],
-            ),
-            all_screens=True,
-        )
-    except Exception as exc:
-        raise RuntimeError(f"选区截图失败：{type(exc).__name__}: {exc}") from exc
+    image = _capture_region(region)
 
     filename = f"region_{datetime.now().strftime('%Y%m%d_%H%M%S_%f')}{suffix}"
     output_path = folder / filename

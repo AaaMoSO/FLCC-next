@@ -1,0 +1,8 @@
+﻿{
+  "frame_interval_seconds": 0.5,
+  "idle_frame_count": 10,
+  "image_mean_change_threshold": 1.0,
+  "audio_level_change_db_threshold": 1.0,
+  "audio_sample_rate": 48000,
+  "audio_channels": 2
+}
