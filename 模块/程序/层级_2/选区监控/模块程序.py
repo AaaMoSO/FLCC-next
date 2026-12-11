@@ -61,9 +61,9 @@ def _load_config() -> dict[str, Any]:
     if (
         isinstance(idle_frame_count, bool)
         or not isinstance(idle_frame_count, int)
-        or idle_frame_count < 1
+        or idle_frame_count < 2
     ):
-        raise ValueError("idle_frame_count 必须是大于等于 1 的整数")
+        raise ValueError("idle_frame_count 必须是大于等于 2 的整数")
 
     image_mean_change_threshold = config.get("image_mean_change_threshold")
     if (
@@ -208,6 +208,7 @@ def _sleep_to_next_frame(frame_start_timestamp: int, interval_seconds: float) ->
 def monitor_region(
     region_file: str | Path | None = None,
     enable_volume_detection: bool = False,
+    idle_frame_count: int | None = None,
 ) -> bool:
     """阻塞监控 region 选区，直到连续无图像和音量变化。
 
@@ -216,9 +217,11 @@ def monitor_region(
             ``region_file``。
         enable_volume_detection: 是否监测默认扬声器的系统音频回环。
             False 时只比较图像，不会导入或打开 soundcard。
+        idle_frame_count: 连续多少帧无变化时返回 True。为 None 时使用
+            配置中的值；显式传入时必须大于等于 2。
 
     Returns:
-        连续 ``idle_frame_count`` 帧无变化时返回 True。
+        连续无变化帧数达到指定值后返回 True。
 
     Raises:
         ValueError: 参数或配置非法。
@@ -229,10 +232,22 @@ def monitor_region(
         raise ValueError("region_file 必须是字符串、Path 或 None")
     if not isinstance(enable_volume_detection, bool):
         raise ValueError("enable_volume_detection 必须是布尔值")
+    if idle_frame_count is not None:
+        if (
+            isinstance(idle_frame_count, bool)
+            or not isinstance(idle_frame_count, int)
+            or idle_frame_count < 2
+        ):
+            raise ValueError("idle_frame_count 必须是大于等于 2 的整数或 None")
 
     config = _load_config()
     effective_region_file = (
         region_file if region_file is not None else config["region_file"]
+    )
+    effective_idle_frame_count = (
+        config["idle_frame_count"]
+        if idle_frame_count is None
+        else idle_frame_count
     )
     region_path = Path(effective_region_file).expanduser()
     if not region_path.is_absolute():
@@ -241,7 +256,6 @@ def monitor_region(
         raise FileNotFoundError(f"region 文件不存在：{region_path}")
 
     frame_interval_seconds = config["frame_interval_seconds"]
-    idle_frame_count = config["idle_frame_count"]
     image_threshold = config["image_mean_change_threshold"]
     audio_threshold = config["audio_level_change_db_threshold"]
 
@@ -289,7 +303,7 @@ def monitor_region(
             else:
                 idle_streak += 1
 
-            if idle_streak >= idle_frame_count:
+            if idle_streak >= effective_idle_frame_count:
                 previous_image = None
                 previous_audio_db = None
                 return True
