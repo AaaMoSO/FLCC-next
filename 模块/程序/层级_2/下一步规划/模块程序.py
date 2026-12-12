@@ -26,7 +26,7 @@ from 模块.程序.层级_1.hy_4_flash调用.模块程序 import call_hy4_flash
 from 模块.程序.层级_1.选区截图.模块程序 import grab_region_image
 from 模块.程序.层级_1.变量计时器.模块程序 import start_timing, stop_timing
 
-__all__ = ["plan_next_step"]
+__all__ = ["plan_next_step", "append_plan_context"]
 
 _MODULE_DIR = Path(__file__).resolve().parent
 _BASE_CONFIG_PATH = _MODULE_DIR / "基础配置.json"
@@ -285,3 +285,50 @@ def plan_next_step(
             "总计": total_ms,
         },
     }
+
+def append_plan_context(
+    context: str,
+    plan_result: dict[str, Any],
+    step: int,
+) -> str:
+    """把本次规划结果拼接为一行新的任务上下文。
+
+    Args:
+        context: 已有上下文；可以为空字符串。
+        plan_result: ``plan_next_step`` 返回的结果字典，必须包含
+            ``下一步规划`` 和 ``判断依据`` 字段。
+        step: 当前步数，必须是从 1 开始的整数。
+
+    Returns:
+        拼接后的上下文字符串。格式为：
+        ``第N步||判断依据：...||下一步规划：...``
+
+    Raises:
+        ValueError: 参数类型、步数或规划结果字段非法。
+    """
+    if not isinstance(context, str):
+        raise ValueError("context 必须是字符串")
+    if not isinstance(plan_result, dict):
+        raise ValueError("plan_result 必须是字典")
+    if isinstance(step, bool) or not isinstance(step, int) or step < 1:
+        raise ValueError("step 必须是从 1 开始的整数")
+
+    reason = plan_result.get("判断依据")
+    if not isinstance(reason, str):
+        raise ValueError("plan_result 缺少字符串字段：判断依据")
+
+    next_step = plan_result.get("下一步规划")
+    if next_step is None:
+        next_step_text = "无"
+    elif isinstance(next_step, str):
+        next_step_text = next_step.strip() or "无"
+    else:
+        raise ValueError("plan_result.下一步规划 必须是字符串或 None")
+
+    line = (
+        f"第{step}步||判断依据：{reason.strip()}"
+        f"||下一步规划：{next_step_text}"
+    )
+    if not context:
+        return line
+    return context.rstrip("\r\n") + "\n" + line
