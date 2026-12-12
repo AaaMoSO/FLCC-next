@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import time
+import warnings
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
@@ -168,6 +169,7 @@ def _open_loopback_recorder(
         raise RuntimeError(
             "开启音量检测需要安装 soundcard 依赖"
         ) from exc
+    soundcard_warning = getattr(sc, "SoundcardRuntimeWarning", Warning)
 
     speaker = sc.default_speaker()
     if speaker is None:
@@ -193,7 +195,13 @@ def _open_loopback_recorder(
             f"系统音频回环录音失败：{type(exc).__name__}: {exc}"
         ) from exc
     try:
-        yield recorder
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore",
+                message="data discontinuity in recording",
+                category=soundcard_warning,
+            )
+            yield recorder
     finally:
         recorder_context.__exit__(None, None, None)
 
