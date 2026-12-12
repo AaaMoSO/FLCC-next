@@ -1,0 +1,10 @@
+﻿{
+  "region_file": "D:\\AaaMoSO's Hub\\Hub\\FLCC_next\\模块\\程序\\层级_1\\区域框选\\选区\\region.json",
+  "classification_root": "../../../../主程序/分类依据",
+  "classification_prompt": "提示词/01_分类任务.md",
+  "validation_prompt": "提示词/02_校验任务.md",
+  "model": "deepseek",
+  "max_rounds": 3,
+  "max_invalid_retries": 2,
+  "image_detail": "high"
+}
