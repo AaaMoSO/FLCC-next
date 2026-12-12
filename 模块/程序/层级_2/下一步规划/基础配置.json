@@ -1,0 +1,6 @@
+﻿{
+  "classification_root": "../../../../主程序/分类依据",
+  "prompt_file": "提示词/01_完成判断与下一步规划.md",
+  "model": "deepseek",
+  "image_detail": "high"
+}
