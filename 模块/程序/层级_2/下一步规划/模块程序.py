@@ -76,24 +76,12 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(image_detail, str) or not image_detail.strip():
         raise ValueError("image_detail 必须是非空字符串")
 
-    single_action_type_ids = config.get("single_action_type_ids", [])
-    if not isinstance(single_action_type_ids, list):
-        raise ValueError("single_action_type_ids 必须是字符串数组")
-    normalized_single_action_ids: list[str] = []
-    for index, item in enumerate(single_action_type_ids):
-        if not isinstance(item, str) or not item.strip():
-            raise ValueError(
-                f"single_action_type_ids[{index}] 必须是非空字符串"
-            )
-        normalized_single_action_ids.append(item.strip())
-
     return {
         "region_file": _resolve_module_path(region_file.strip()),
         "classification_root": _resolve_module_path(classification_root.strip()),
         "prompt_file": _resolve_module_path(prompt_file.strip()),
         "model": model.strip().lower(),
         "image_detail": image_detail.strip(),
-        "single_action_type_ids": normalized_single_action_ids,
     }
 
 
@@ -276,32 +264,6 @@ def plan_next_step(
     fixed_prompt = _read_text(config["prompt_file"], "下一步规划提示词")
 
     total_start = start_timing()
-    context_step_count = len(
-        [line for line in task_context.splitlines() if line.strip()]
-    )
-    if (
-        validated_task_id in config["single_action_type_ids"]
-        and context_step_count >= 1
-    ):
-        return {
-            "类型编号": validated_task_id,
-            "已完成": True,
-            "下一步规划": None,
-            "判断依据": (
-                "该类型配置为单次动作类型。本轮已经产生至少一个规划步骤，"
-                "停止在同一轮内重复执行，实际效果交由外层选区监控继续验证。"
-            ),
-            "用量": {
-                "输入token": 0,
-                "输出token": 0,
-                "缓存命中率": 0.0,
-            },
-            "耗时毫秒": {
-                "LLM": 0.0,
-                "总计": float(stop_timing(total_start, "ms", 1)),
-            },
-        }
-
     screenshot = grab_region_image(region_path)
     screenshot_data_url = _image_data_url(screenshot)
     content = _build_content(
