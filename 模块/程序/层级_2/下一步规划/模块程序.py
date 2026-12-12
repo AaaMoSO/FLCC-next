@@ -127,13 +127,20 @@ def _build_content(
     screenshot_data_url: str,
     image_detail: str,
 ) -> list[dict[str, Any]]:
-    context_text = task_context if task_context.strip() else "暂无本轮任务上下文。"
+    context_lines = [line for line in task_context.splitlines() if line.strip()]
+    context_step_count = len(context_lines)
+    context_text = (
+        task_context
+        if task_context.strip()
+        else "上下文为空，本轮尚未进行任何规划步骤。"
+    )
     text = (
         fixed_prompt
         + "\n\n资料 A：类型编号与操作方法\n"
         + f"类型编号：{task_id}\n"
         + operation_method
         + "\n\n资料 B：本轮任务上下文\n"
+        + f"本轮已有规划步数：{context_step_count}\n"
         + context_text
         + "\n\n资料 C：当前 region 截图，见下图。"
     )
