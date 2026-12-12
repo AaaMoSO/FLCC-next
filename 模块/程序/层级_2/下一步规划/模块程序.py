@@ -1,4 +1,4 @@
-﻿"""下一步规划模块。
+"""下一步规划模块。
 
 公开函数 ``plan_next_step`` 根据类型编号、本轮任务上下文、对应类型的
 操作方法以及当前 region 截图，调用一次 LLM 同时判断任务是否完成，
@@ -56,6 +56,10 @@ def _load_config() -> dict[str, Any]:
     if not isinstance(config, dict):
         raise ValueError("下一步规划配置根节点必须是 JSON 对象")
 
+    region_file = config.get("region_file")
+    if not isinstance(region_file, str) or not region_file.strip():
+        raise ValueError("region_file 必须是非空字符串")
+
     classification_root = config.get("classification_root")
     if not isinstance(classification_root, str) or not classification_root.strip():
         raise ValueError("classification_root 必须是非空字符串")
@@ -73,6 +77,7 @@ def _load_config() -> dict[str, Any]:
         raise ValueError("image_detail 必须是非空字符串")
 
     return {
+        "region_file": _resolve_module_path(region_file.strip()),
         "classification_root": _resolve_module_path(classification_root.strip()),
         "prompt_file": _resolve_module_path(prompt_file.strip()),
         "model": model.strip().lower(),
@@ -207,25 +212,42 @@ def _parse_plan_response(response: Any) -> tuple[bool, str | None, str]:
     return False, next_step.strip(), reason
 
 
-def plan_next_step(task_id: str, task_context: str) -> dict[str, Any]:
+def plan_next_step(
+    task_id: str,
+    task_context: str,
+    *,
+    region_file: str | Path | None = None,
+) -> dict[str, Any]:
     """判断任务是否完成，并在未完成时生成下一步自然语言规划。
 
     Args:
         task_id: 类型编号，例如 ``"001"``。
         task_context: 本轮任务上下文。可以是空字符串。
+        region_file: region JSON 文件路径；为 None 时使用配置中的
+            ``region_file``。
 
     Returns:
         包含类型编号、是否完成、下一步规划、判断依据、token 用量和耗时的字典。
 
     Raises:
         ValueError: 参数或配置非法。
-        RuntimeError: 操作方法、提示词缺失，模型调用失败或输出格式非法。
+        RuntimeError: 操作方法、提示词缺失，截图失败，模型调用失败或输出格式非法。
     """
     validated_task_id = _validate_task_id(task_id)
     if not isinstance(task_context, str):
         raise ValueError("task_context 必须是字符串")
+    if region_file is not None and not isinstance(region_file, (str, Path)):
+        raise ValueError("region_file 必须是字符串、Path 或 None")
 
     config = _load_config()
+    effective_region_file = (
+        region_file if region_file is not None else config["region_file"]
+    )
+    region_path = Path(effective_region_file).expanduser()
+    if not region_path.is_absolute():
+        region_path = (Path.cwd() / region_path).resolve()
+    if not region_path.is_file():
+        raise FileNotFoundError(f"region 文件不存在：{region_path}")
     type_dir = config["classification_root"] / "类型" / validated_task_id
     operation_method_path = type_dir / "操作方法.md"
     operation_method = _read_text(
@@ -235,7 +257,7 @@ def plan_next_step(task_id: str, task_context: str) -> dict[str, Any]:
     fixed_prompt = _read_text(config["prompt_file"], "下一步规划提示词")
 
     total_start = start_timing()
-    screenshot = grab_region_image()
+    screenshot = grab_region_image(region_path)
     screenshot_data_url = _image_data_url(screenshot)
     content = _build_content(
         fixed_prompt,
