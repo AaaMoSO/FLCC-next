@@ -295,8 +295,9 @@ def append_plan_context(
 
     Args:
         context: 已有上下文；可以为空字符串。
-        plan_result: ``plan_next_step`` 返回的结果字典，必须包含
-            ``下一步规划`` 和 ``判断依据`` 字段。
+        plan_result: ``plan_next_step`` 返回的完整结果字典。调用方无需
+            预先提取字段；本函数会自行读取其中的 ``下一步规划`` 和
+            ``判断依据``。
         step: 当前步数，必须是从 1 开始的整数。
 
     Returns:
