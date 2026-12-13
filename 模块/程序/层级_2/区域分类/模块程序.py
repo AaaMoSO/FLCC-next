@@ -4,6 +4,9 @@
 初次分类只使用根目录类型表；校验阶段使用候选类型的类型描述、校验图和
 当前截图。校验失败时把候选类型加入排除列表并重新分类。
 
+分类使用 DeepSeek、Hy-4 或本地 Qwen3.5 2B，模型由配置选择。
+程序决策只读取分类 JSON 的 type_id 和校验 JSON 的 match；reason 仅用于日志。
+
 本模块不执行类型对应的操作方法。
 """
 
@@ -23,6 +26,7 @@ from 模块.程序.层级_1.Deepseekv4_1flash调用.模块程序 import (
     get_token_usage,
 )
 from 模块.程序.层级_1.hy_4_flash调用.模块程序 import call_hy4_flash
+from 模块.程序.层级_1.Qwen3_5_2B调用.模块程序 import call_qwen35_2b
 from 模块.程序.层级_1.选区截图.模块程序 import grab_region_image
 from 模块.程序.层级_1.变量计时器.模块程序 import start_timing, stop_timing
 
@@ -33,6 +37,8 @@ _BASE_CONFIG_PATH = _MODULE_DIR / "基础配置.json"
 _PRIORITY_CONFIG_PATH = _MODULE_DIR / "优先配置.json"
 _UNKNOWN_TYPE_ID = "XXX"
 _DEFAULT_UNKNOWN_DESCRIPTION = "除上述情况外的任何异常。"
+# 程序决策字段：分类只看 type_id，校验只看 match。
+# reason 仅作为日志和调试记录保存，不参与分支判断。
 _TYPE_ID_PATTERN = re.compile(r"^[^/\\:：]+$")
 
 
@@ -75,8 +81,19 @@ def _load_config() -> dict[str, Any]:
         raise ValueError("validation_prompt 必须是非空字符串")
 
     model = config.get("model")
-    if not isinstance(model, str) or model.strip().lower() not in {"deepseek", "hy4"}:
-        raise ValueError("model 只能是 deepseek 或 hy4")
+    if not isinstance(model, str):
+        raise ValueError("model 必须是字符串")
+    normalized_model = model.strip().lower().replace("-", "_").replace(".", "_")
+    if normalized_model not in {"deepseek", "hy4", "qwen3_5_2b"}:
+        raise ValueError("model 只能是 deepseek、hy4 或 qwen3_5_2b")
+
+    qwen_max_tokens = config.get("qwen_max_tokens", 512)
+    if (
+        isinstance(qwen_max_tokens, bool)
+        or not isinstance(qwen_max_tokens, int)
+        or qwen_max_tokens < 1
+    ):
+        raise ValueError("qwen_max_tokens 必须是大于等于 1 的整数")
 
     max_rounds = config.get("max_rounds")
     if (
@@ -103,7 +120,8 @@ def _load_config() -> dict[str, Any]:
         "classification_root": _resolve_module_path(classification_root.strip()),
         "classification_prompt": _resolve_module_path(classification_prompt.strip()),
         "validation_prompt": _resolve_module_path(validation_prompt.strip()),
-        "model": model.strip().lower(),
+        "model": normalized_model,
+        "qwen_max_tokens": qwen_max_tokens,
         "max_rounds": max_rounds,
         "max_invalid_retries": max_invalid_retries,
         "image_detail": image_detail.strip(),
@@ -245,6 +263,15 @@ def _extract_message_content(response: Any) -> Any:
         raise RuntimeError("模型输出不是合法 JSON") from exc
 
 
+def _log_reason(value: Any) -> str:
+    """把 reason 转为日志文本，不参与程序判断。"""
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return ""
+    return str(value)
+
+
 def _parse_classification_response(response: Any) -> tuple[str, str]:
     content = _extract_message_content(response)
     if not isinstance(content, dict):
@@ -252,9 +279,7 @@ def _parse_classification_response(response: Any) -> tuple[str, str]:
     type_id = content.get("type_id")
     if not isinstance(type_id, str) or not type_id.strip():
         raise RuntimeError("分类输出缺少非空 type_id")
-    reason = content.get("reason", "")
-    if not isinstance(reason, str):
-        reason = str(reason)
+    reason = _log_reason(content.get("reason"))
     return type_id.strip(), reason
 
 
@@ -265,17 +290,24 @@ def _parse_validation_response(response: Any) -> tuple[bool, str]:
     match = content.get("match")
     if not isinstance(match, bool):
         raise RuntimeError("校验输出 match 必须是布尔值")
-    reason = content.get("reason", "")
-    if not isinstance(reason, str):
-        reason = str(reason)
+    reason = _log_reason(content.get("reason"))
     return match, reason
 
 
 def _call_model(
     content: list[dict[str, Any]],
     model: str,
+    qwen_max_tokens: int,
 ) -> tuple[dict[str, Any], dict[str, int | float]]:
-    if model == "hy4":
+    if model == "qwen3_5_2b":
+        response = call_qwen35_2b(
+            [{"role": "user", "content": content}],
+            max_tokens=qwen_max_tokens,
+            temperature=0,
+            response_format={"type": "json_object"},
+            chat_template_kwargs={"enable_thinking": False},
+        )
+    elif model == "hy4":
         response = call_hy4_flash(
             [{"role": "user", "content": content}],
             json_mode=True,
@@ -392,6 +424,7 @@ def _classify_round(
     excluded_type_ids: list[str],
     definitions: dict[str, dict[str, Any]],
     model: str,
+    qwen_max_tokens: int,
     max_invalid_retries: int,
 ) -> tuple[str, str, list[dict[str, int | float]], int, int]:
     usages: list[dict[str, int | float]] = []
@@ -410,9 +443,10 @@ def _classify_round(
         )
         calls += 1
         try:
-            response, usage = _call_model(content, model)
+            response, usage = _call_model(content, model, qwen_max_tokens)
             usages.append(usage)
             type_id, reason = _parse_classification_response(response)
+            # 只使用 type_id 控制分类流程；reason 只做记录。
             if type_id.upper() == _UNKNOWN_TYPE_ID:
                 return _UNKNOWN_TYPE_ID, reason, usages, calls, invalid_responses
             if type_id not in definitions:
@@ -441,6 +475,7 @@ def _validate_candidate(
     screenshot_data_url: str,
     image_detail: str,
     model: str,
+    qwen_max_tokens: int,
     max_invalid_retries: int,
 ) -> tuple[bool, str, list[dict[str, int | float]], int, int]:
     usages: list[dict[str, int | float]] = []
@@ -463,9 +498,10 @@ def _validate_candidate(
             })
         calls += 1
         try:
-            response, usage = _call_model(content, model)
+            response, usage = _call_model(content, model, qwen_max_tokens)
             usages.append(usage)
             match, reason = _parse_validation_response(response)
+            # 只使用 match 控制校验结果；reason 只做记录。
             return match, reason, usages, calls, invalid_responses
         except Exception as exc:
             invalid_responses += 1
@@ -575,6 +611,7 @@ def classify_region(
             excluded_type_ids,
             definitions,
             config["model"],
+            config["qwen_max_tokens"],
             config["max_invalid_retries"],
         )
         classification_ms += float(stop_timing(classification_start, "ms", 1))
@@ -609,6 +646,7 @@ def classify_region(
             screenshot_data_url,
             config["image_detail"],
             config["model"],
+            config["qwen_max_tokens"],
             config["max_invalid_retries"],
         )
         validation_ms += float(stop_timing(validation_start, "ms", 1))
