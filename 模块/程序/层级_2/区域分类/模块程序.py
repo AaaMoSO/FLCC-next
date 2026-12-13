@@ -1,13 +1,14 @@
 """区域分类模块。
 
 公开函数 ``classify_region`` 对 region 选区截图进行类型分类和候选类型校验。
-初次分类只使用根目录类型表；校验阶段使用候选类型的类型描述、校验图和
-当前截图。校验失败时把候选类型加入排除列表并重新分类。
+初次分类只使用根目录类型表；校验阶段假设候选类型成立，只读取该类型
+``操作方法.md`` 中的「可执行性契约」，检查当前截图能否执行该类型方案。
+校验明确不可执行时把候选类型加入排除列表，并且最多重新分类一次。
 
 分类使用 DeepSeek、Hy-4 或本地 Qwen3.5 2B，模型由配置选择。
-程序决策只读取分类 JSON 的 type_id 和校验 JSON 的 match；
-reason、evidence、matched_evidence、conflict_evidence、missing_evidence
-仅用于日志、记录和下一轮提示词反馈。
+程序决策只读取分类 JSON 的 type_id，以及校验结果中由结构化的逐条件状态
+推导出的可执行性；reason、evidence、critical_visible_text 等自然语言字段
+仅用于日志和记录。
 
 本模块不执行类型对应的操作方法。
 """
@@ -39,9 +40,26 @@ _BASE_CONFIG_PATH = _MODULE_DIR / "基础配置.json"
 _PRIORITY_CONFIG_PATH = _MODULE_DIR / "优先配置.json"
 _UNKNOWN_TYPE_ID = "XXX"
 _DEFAULT_UNKNOWN_DESCRIPTION = "除上述情况外的任何异常。"
-# 程序决策字段：分类只看 type_id，校验只看 match。
-# reason 仅作为日志和调试记录保存，不参与分支判断。
+# 程序决策字段：分类只看 type_id；校验只看逐条件状态推导出的可执行性。
+# reason、evidence、critical_visible_text 只做日志和记录，不参与分支判断。
 _TYPE_ID_PATTERN = re.compile(r"^[^/\\:：]+$")
+_OPERATION_CONTRACT_HEADING = "## 可执行性契约"
+_VALIDATION_EXECUTABLE = "可执行"
+_VALIDATION_NOT_EXECUTABLE = "不可执行"
+_VALIDATION_UNCERTAIN = "不确定"
+_VALIDATION_STATUS_VALUES = {"满足", "不满足", "看不清"}
+_VALIDATION_HARD_BLOCK_PHRASES = {
+    "004": (
+        "AI助教",
+        "AI 助教",
+        "小智",
+        "出题",
+        "【判断题】",
+        "判断题】",
+        "A. 对",
+        "B. 错",
+    ),
+}
 
 
 def _resolve_module_path(value: str | Path) -> Path:
@@ -158,6 +176,18 @@ def _split_type_line(line: str) -> tuple[str, str]:
     return type_id, description
 
 
+def _extract_operation_contract(operation_method: str) -> str:
+    """提取操作方法中的可执行性契约段；旧类型没有该段时使用全文。"""
+    marker_index = operation_method.find(_OPERATION_CONTRACT_HEADING)
+    if marker_index < 0:
+        return operation_method.strip()
+    section = operation_method[marker_index:]
+    next_heading = section.find("\n## ", len(_OPERATION_CONTRACT_HEADING))
+    if next_heading >= 0:
+        section = section[:next_heading]
+    return section.strip()
+
+
 def _load_type_definitions(
     classification_root: Path,
 ) -> tuple[dict[str, dict[str, Any]], str]:
@@ -194,15 +224,24 @@ def _load_type_definitions(
         if not type_dir.is_dir():
             raise RuntimeError(f"类型目录不存在：{type_dir}")
         description_path = type_dir / "类型描述.md"
+        operation_method_path = type_dir / "操作方法.md"
         validation_image_path = type_dir / "类型校验图.png"
-        if not validation_image_path.is_file():
-            raise RuntimeError(f"类型校验图不存在：{validation_image_path}")
         descriptions = _read_text(description_path, f"类型 {type_id} 的类型描述")
+        operation_method = _read_text(
+            operation_method_path,
+            f"类型 {type_id} 的操作方法",
+        )
         definitions[type_id] = {
             "type_id": type_id,
             "table_description": table_description,
             "description": descriptions,
-            "validation_image_path": validation_image_path,
+            "operation_method": operation_method,
+            "operation_contract": _extract_operation_contract(operation_method),
+            "validation_image_path": (
+                validation_image_path
+                if validation_image_path.is_file()
+                else None
+            ),
         }
     return definitions, unknown_description
 
@@ -298,20 +337,210 @@ def _parse_classification_response(response: Any) -> tuple[str, str, list[str]]:
     return type_id.strip(), reason, evidence
 
 
+def _normalize_validation_status(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    aliases = {
+        "满足": "满足",
+        "已满足": "满足",
+        "是": "满足",
+        "true": "满足",
+        "yes": "满足",
+        "不满足": "不满足",
+        "未满足": "不满足",
+        "否": "不满足",
+        "false": "不满足",
+        "no": "不满足",
+        "看不清": "看不清",
+        "不确定": "看不清",
+        "无法判断": "看不清",
+        "unknown": "看不清",
+    }
+    return aliases.get(text.lower(), "")
+
+
+def _normalize_can_execute(value: Any) -> str:
+    if isinstance(value, bool):
+        return _VALIDATION_EXECUTABLE if value else _VALIDATION_NOT_EXECUTABLE
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    aliases = {
+        "可执行": _VALIDATION_EXECUTABLE,
+        "可以执行": _VALIDATION_EXECUTABLE,
+        "能执行": _VALIDATION_EXECUTABLE,
+        "true": _VALIDATION_EXECUTABLE,
+        "yes": _VALIDATION_EXECUTABLE,
+        "不可执行": _VALIDATION_NOT_EXECUTABLE,
+        "不能执行": _VALIDATION_NOT_EXECUTABLE,
+        "无法执行": _VALIDATION_NOT_EXECUTABLE,
+        "false": _VALIDATION_NOT_EXECUTABLE,
+        "no": _VALIDATION_NOT_EXECUTABLE,
+        "不确定": _VALIDATION_UNCERTAIN,
+        "unknown": _VALIDATION_UNCERTAIN,
+    }
+    return aliases.get(text.lower(), "")
+
+
+def _normalize_text_list(value: Any, *, max_items: int = 3) -> list[str]:
+    if isinstance(value, str):
+        items = [value]
+    elif isinstance(value, list):
+        items = value
+    else:
+        return []
+    result: list[str] = []
+    for item in items:
+        text = str(item).strip() if item is not None else ""
+        if text:
+            result.append(text)
+        if len(result) >= max_items:
+            break
+    return result
+
+
+def _normalize_precondition_results(value: Any) -> list[dict[str, str]]:
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, str]] = []
+    for item in value:
+        if not isinstance(item, dict):
+            continue
+        condition = str(item.get("condition", "")).strip()
+        status = _normalize_validation_status(item.get("status"))
+        evidence = str(item.get("evidence", "")).strip()
+        if not condition and not status and not evidence:
+            continue
+        result.append({
+            "condition": condition,
+            "status": status or "未知",
+            "evidence": evidence,
+        })
+    return result
+
+
+def _derive_validation_verdict(
+    type_id: str,
+    precondition_results: list[dict[str, str]],
+    visible_text_items: list[str],
+    model_verdict: str,
+    blocking_evidence: list[str],
+) -> tuple[str, list[str]]:
+    """由结构化条件状态推导可执行性；不直接用自然语言 reason 做决定。"""
+    statuses = [
+        item["status"]
+        for item in precondition_results
+        if item["status"] in _VALIDATION_STATUS_VALUES
+    ]
+    if any(status == "不满足" for status in statuses):
+        verdict = _VALIDATION_NOT_EXECUTABLE
+    elif any(status == "看不清" for status in statuses):
+        verdict = _VALIDATION_UNCERTAIN
+    elif statuses and all(status == "满足" for status in statuses):
+        verdict = _VALIDATION_EXECUTABLE
+    elif model_verdict in {
+        _VALIDATION_EXECUTABLE,
+        _VALIDATION_NOT_EXECUTABLE,
+        _VALIDATION_UNCERTAIN,
+    }:
+        verdict = model_verdict
+    else:
+        verdict = _VALIDATION_UNCERTAIN
+
+    # 条件表全部满足，但模型明确报告了具体硬阻断项时，以硬阻断项为准。
+    if (
+        verdict == _VALIDATION_EXECUTABLE
+        and model_verdict == _VALIDATION_NOT_EXECUTABLE
+        and blocking_evidence
+    ):
+        verdict = _VALIDATION_NOT_EXECUTABLE
+
+    hard_block_hits: list[str] = []
+    phrases = _VALIDATION_HARD_BLOCK_PHRASES.get(type_id, ())
+    if phrases:
+        visible_text = " ".join(visible_text_items)
+        hard_block_hits = [phrase for phrase in phrases if phrase in visible_text]
+    if hard_block_hits:
+        verdict = _VALIDATION_NOT_EXECUTABLE
+
+    return verdict, hard_block_hits
+
+
 def _parse_validation_response(
     response: Any,
-) -> tuple[bool, str, list[str], list[str], list[str]]:
+    type_id: str,
+) -> dict[str, Any]:
     content = _extract_message_content(response)
     if not isinstance(content, dict):
         raise RuntimeError("校验输出必须是 JSON 对象")
-    match = content.get("match")
-    if not isinstance(match, bool):
-        raise RuntimeError("校验输出 match 必须是布尔值")
+
+    precondition_results = _normalize_precondition_results(
+        content.get("precondition_results")
+    )
+    critical_visible_text = _normalize_text_list(
+        content.get("critical_visible_text"),
+        max_items=3,
+    )
+    blocking_evidence = _log_evidence(content.get("blocking_evidence"))
     reason = _log_reason(content.get("reason"))
-    matched_evidence = _log_evidence(content.get("matched_evidence"))
-    conflict_evidence = _log_evidence(content.get("conflict_evidence"))
-    missing_evidence = _log_evidence(content.get("missing_evidence"))
-    return match, reason, matched_evidence, conflict_evidence, missing_evidence
+    model_verdict = _normalize_can_execute(content.get("can_execute"))
+
+    # 兼容旧格式：只有 match 时映射为可执行/不可执行。
+    if not precondition_results and not model_verdict:
+        legacy_match = content.get("match")
+        if isinstance(legacy_match, bool):
+            model_verdict = (
+                _VALIDATION_EXECUTABLE
+                if legacy_match
+                else _VALIDATION_NOT_EXECUTABLE
+            )
+        else:
+            raise RuntimeError(
+                "校验输出缺少 precondition_results 或可执行性字段"
+            )
+
+    visible_text_items = list(critical_visible_text)
+    for item in precondition_results:
+        # 只扫描画面证据，不扫描条件原文；条件原文本身可能包含硬阻断词。
+        visible_text_items.append(item["evidence"])
+    visible_text_items.extend(blocking_evidence)
+
+    verdict, hard_block_hits = _derive_validation_verdict(
+        type_id,
+        precondition_results,
+        visible_text_items,
+        model_verdict,
+        blocking_evidence,
+    )
+
+    missing_evidence = [
+        f"{item['condition']}：{item['evidence']}"
+        for item in precondition_results
+        if item["status"] == "不满足" and item["evidence"]
+    ]
+    if missing_evidence:
+        for item in missing_evidence:
+            if item not in blocking_evidence:
+                blocking_evidence.append(item)
+    for phrase in hard_block_hits:
+        marker = f"关键可见文字命中硬阻断词：{phrase}"
+        if marker not in blocking_evidence:
+            blocking_evidence.append(marker)
+
+    # 「不可执行」必须有具体阻断证据；没有证据时降级为非反证的「不确定」。
+    if verdict == _VALIDATION_NOT_EXECUTABLE and not blocking_evidence:
+        verdict = _VALIDATION_UNCERTAIN
+
+    return {
+        "可执行性": verdict,
+        "match": verdict == _VALIDATION_EXECUTABLE,
+        "模型判定": model_verdict,
+        "precondition_results": precondition_results,
+        "critical_visible_text": critical_visible_text,
+        "blocking_evidence": blocking_evidence,
+        "reason": reason,
+    }
 
 
 def _call_model(
@@ -394,29 +623,24 @@ def _build_classification_content(
 def _build_validation_content(
     fixed_prompt: str,
     type_definition: dict[str, Any],
-    validation_image_data_url: str,
     screenshot_data_url: str,
     image_detail: str,
-    classification_evidence: list[str],
-    classification_reason: str,
 ) -> list[dict[str, Any]]:
-    evidence_lines = "\n".join(f"- {item}" for item in classification_evidence)
-    if not evidence_lines:
-        evidence_lines = "- 分类器未提供结构化证据"
+    """构建可执行性校验请求。
+
+    校验器只看到当前截图、假定类型和该类型的可执行性契约，不接收
+    分类器的 evidence/reason，也不接收类型校验图，避免二次判断身份。
+    """
     text = (
         fixed_prompt
-        + "\n\n资料 A：候选类型编号和类型描述\n"
+        + "\n\n资料 A：假定类型编号、类型描述与可执行性契约\n"
         + f"类型编号：{type_definition['type_id']}\n"
         + f"类型描述：{type_definition['description']}\n\n"
-        + "资料 B：候选类型校验图，见下图。\n"
-        + "资料 C：当前 region 截图，见下图。\n\n"
-        + "资料 D：分类器提供的分类证据\n"
-        + evidence_lines
-        + f"\n分类器理由：{classification_reason}"
+        + type_definition["operation_contract"]
+        + "\n\n资料 B：当前 region 截图，见下图。"
     )
     return [
         {"type": "text", "text": text},
-        _image_block(validation_image_data_url, image_detail),
         _image_block(screenshot_data_url, image_detail),
     ]
 
@@ -520,15 +744,12 @@ def _classify_round(
 def _validate_candidate(
     fixed_prompt: str,
     type_definition: dict[str, Any],
-    validation_image_data_url: str,
     screenshot_data_url: str,
     image_detail: str,
     model: str,
     qwen_max_tokens: int,
     max_invalid_retries: int,
-    classification_evidence: list[str],
-    classification_reason: str,
-) -> tuple[bool, str, list[str], list[str], list[str], list[dict[str, int | float]], int, int]:
+) -> tuple[dict[str, Any], list[dict[str, int | float]], int, int]:
     usages: list[dict[str, int | float]] = []
     calls = 0
     invalid_responses = 0
@@ -538,11 +759,8 @@ def _validate_candidate(
         content = _build_validation_content(
             fixed_prompt,
             type_definition,
-            validation_image_data_url,
             screenshot_data_url,
             image_detail,
-            classification_evidence,
-            classification_reason,
         )
         if correction:
             content.append({
@@ -553,30 +771,39 @@ def _validate_candidate(
         try:
             response, usage = _call_model(content, model, qwen_max_tokens)
             usages.append(usage)
-            match, reason, matched_evidence, conflict_evidence, missing_evidence = (
-                _parse_validation_response(response)
+            result = _parse_validation_response(
+                response,
+                type_definition["type_id"],
             )
-            # 只使用 match 控制校验结果；其余字段只做记录与下一轮反馈。
-            return (
-                match,
-                reason,
-                matched_evidence,
-                conflict_evidence,
-                missing_evidence,
-                usages,
-                calls,
-                invalid_responses,
-            )
+            return result, usages, calls, invalid_responses
         except Exception as exc:
             invalid_responses += 1
             correction = (
                 "上一轮校验输出无效："
                 f"{type(exc).__name__}: {exc}。"
-                "请只输出符合要求的 JSON，match 必须是布尔值 true 或 false。"
+                "请只输出合法 JSON，必须包含 precondition_results 数组，"
+                "且每项 status 只能是「满足」「不满足」「看不清」；"
+                "can_execute 只能是「可执行」「不可执行」「不确定」；"
+                "硬阻断项只能写入 blocking_evidence。"
             )
 
-    raise RuntimeError(
-        f"校验响应连续 {max_invalid_retries + 1} 次无效，最后一次错误：{correction}"
+    return (
+        {
+            "可执行性": _VALIDATION_UNCERTAIN,
+            "match": False,
+            "模型判定": "",
+            "precondition_results": [],
+            "critical_visible_text": [],
+            "blocking_evidence": [],
+            "reason": (
+                f"校验响应连续 {max_invalid_retries + 1} 次无效，"
+                f"最后一次错误：{correction}"
+            ),
+            "错误": correction,
+        },
+        usages,
+        calls,
+        invalid_responses,
     )
 
 
@@ -589,12 +816,12 @@ def classify_region(
     *,
     max_rounds: int | None = None,
 ) -> dict[str, Any]:
-    """对 region 选区进行分类和类型校验。
+    """对 region 选区进行分类和候选类型可执行性校验。
 
     Args:
         region_file: region JSON 文件路径；为 None 时读取配置。
         max_rounds: 最多分类校验轮数；为 None 时读取配置，显式传入时
-            必须大于等于 1。
+            必须大于等于 1。生产配置建议设为 2，即最多重新分类一次。
 
     Returns:
         详细结果字典，包含类型编号、是否已知、排除类型、逐轮记录、
@@ -603,7 +830,7 @@ def classify_region(
     Raises:
         ValueError: 参数或配置非法。
         FileNotFoundError: region 文件不存在。
-        RuntimeError: 类型依据缺失、模型调用失败，或无效响应超过内部重试上限。
+        RuntimeError: 类型依据或提示词缺失，无法完成初始化。
     """
     total_start = start_timing()
     config = _load_config()
@@ -654,9 +881,11 @@ def classify_region(
     validation_calls = 0
     invalid_responses = 0
     validation_failures = 0
+    validation_uncertain = 0
     classification_ms = 0.0
     validation_ms = 0.0
     final_type_id = _UNKNOWN_TYPE_ID
+    last_candidate_id = _UNKNOWN_TYPE_ID
     validation_feedback: dict[str, Any] | None = None
 
     for round_index in range(1, effective_max_rounds + 1):
@@ -668,26 +897,44 @@ def classify_region(
             break
 
         classification_start = start_timing()
-        (
-            type_id,
-            classification_reason,
-            classification_evidence,
-            usages,
-            calls,
-            invalid_count,
-        ) = _classify_round(
-            classification_prompt,
-            type_table,
-            screenshot_data_url,
-            config["image_detail"],
-            excluded_type_ids,
-            definitions,
-            config["model"],
-            config["qwen_max_tokens"],
-            config["max_invalid_retries"],
-            validation_feedback,
-        )
-        classification_ms += float(stop_timing(classification_start, "ms", 1))
+        try:
+            (
+                type_id,
+                classification_reason,
+                classification_evidence,
+                usages,
+                calls,
+                invalid_count,
+            ) = _classify_round(
+                classification_prompt,
+                type_table,
+                screenshot_data_url,
+                config["image_detail"],
+                excluded_type_ids,
+                definitions,
+                config["model"],
+                config["qwen_max_tokens"],
+                config["max_invalid_retries"],
+                validation_feedback,
+            )
+        except Exception as exc:
+            records.append({
+                "轮次": round_index,
+                "分类": {
+                    "type_id": _UNKNOWN_TYPE_ID,
+                    "evidence": [],
+                    "reason": f"分类失败：{type(exc).__name__}: {exc}",
+                },
+                "校验": None,
+                "错误": f"{type(exc).__name__}: {exc}",
+            })
+            final_type_id = _UNKNOWN_TYPE_ID
+            break
+        finally:
+            classification_ms += float(
+                stop_timing(classification_start, "ms", 1)
+            )
+
         classification_usages.extend(usages)
         classification_calls += calls
         invalid_responses += invalid_count
@@ -708,58 +955,62 @@ def classify_region(
             break
 
         definition = definitions[type_id]
-        with Image.open(definition["validation_image_path"]) as source:
-            validation_image = source.convert("RGB")
-        validation_image_data_url = _image_data_url(validation_image)
-
         validation_start = start_timing()
         (
-            match,
-            validation_reason,
-            matched_evidence,
-            conflict_evidence,
-            missing_evidence,
+            validation_result,
             usages,
             calls,
             invalid_count,
         ) = _validate_candidate(
             validation_prompt,
             definition,
-            validation_image_data_url,
             screenshot_data_url,
             config["image_detail"],
             config["model"],
             config["qwen_max_tokens"],
             config["max_invalid_retries"],
-            classification_evidence,
-            classification_reason,
         )
         validation_ms += float(stop_timing(validation_start, "ms", 1))
         validation_usages.extend(usages)
         validation_calls += calls
         invalid_responses += invalid_count
 
-        record["校验"] = {
-            "match": match,
-            "matched_evidence": matched_evidence,
-            "conflict_evidence": conflict_evidence,
-            "missing_evidence": missing_evidence,
-            "reason": validation_reason,
-        }
-        records.append(record)
+        verdict = validation_result["可执行性"]
+        record["校验"] = validation_result
+        last_candidate_id = type_id
 
-        if match:
+        if verdict in {_VALIDATION_EXECUTABLE, _VALIDATION_UNCERTAIN}:
+            if verdict == _VALIDATION_UNCERTAIN and "错误" in validation_result:
+                record["接受判定"] = "输出无效，本轮返回 XXX"
+                records.append(record)
+                final_type_id = _UNKNOWN_TYPE_ID
+                break
+            record["接受判定"] = (
+                "可执行"
+                if verdict == _VALIDATION_EXECUTABLE
+                else "不确定，按未发现反证接受"
+            )
+            records.append(record)
             final_type_id = type_id
+            if verdict == _VALIDATION_UNCERTAIN:
+                validation_uncertain += 1
             break
 
+        record["接受判定"] = "不可执行，排除候选并重新分类"
+        records.append(record)
         validation_failures += 1
         excluded_type_ids.append(type_id)
+        missing_evidence = [
+            f"{item['condition']}：{item['evidence']}"
+            for item in validation_result["precondition_results"]
+            if item["status"] == "不满足" and item["evidence"]
+        ]
         validation_feedback = {
             "candidate_type_id": type_id,
             "classification_evidence": classification_evidence,
-            "conflict_evidence": conflict_evidence,
+            "conflict_evidence": validation_result["blocking_evidence"],
             "missing_evidence": missing_evidence,
-            "validation_reason": validation_reason,
+            "validation_reason": validation_result["reason"],
         }
 
     classification_usage = _aggregate_usages(classification_usages)
@@ -770,6 +1021,7 @@ def classify_region(
     return {
         "类型编号": final_type_id,
         "是否已知": final_type_id.upper() != _UNKNOWN_TYPE_ID,
+        "最后候选类型": last_candidate_id,
         "排除类型": excluded_type_ids,
         "记录": records,
         "统计": {
@@ -777,6 +1029,8 @@ def classify_region(
             "校验调用次数": validation_calls,
             "无效响应次数": invalid_responses,
             "校验失败次数": validation_failures,
+            "校验不可执行次数": validation_failures,
+            "校验不确定次数": validation_uncertain,
         },
         "用量": {
             "分类": classification_usage,

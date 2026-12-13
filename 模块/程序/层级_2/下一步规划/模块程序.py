@@ -144,6 +144,21 @@ def _image_data_url(image: Image.Image) -> str:
     )
 
 
+def _strip_operation_contract(operation_method: str) -> str:
+    """规划器只使用原操作方法，剥离校验专用的可执行性契约段。"""
+    marker = "## 可执行性契约"
+    start = operation_method.find(marker)
+    if start < 0:
+        return operation_method.strip()
+    section = operation_method[start:]
+    next_heading = section.find("\n## ", len(marker))
+    if next_heading >= 0:
+        text = operation_method[:start] + section[next_heading:]
+    else:
+        text = operation_method[:start]
+    return text.strip()
+
+
 def _build_content(
     fixed_prompt: str,
     task_id: str,
@@ -301,10 +316,10 @@ def plan_next_step(
         raise FileNotFoundError(f"region 文件不存在：{region_path}")
     type_dir = config["classification_root"] / "类型" / validated_task_id
     operation_method_path = type_dir / "操作方法.md"
-    operation_method = _read_text(
+    operation_method = _strip_operation_contract(_read_text(
         operation_method_path,
         f"类型 {validated_task_id} 的操作方法",
-    )
+    ))
     fixed_prompt = _read_text(config["prompt_file"], "下一步规划提示词")
 
     total_start = start_timing()

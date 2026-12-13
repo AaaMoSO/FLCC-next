@@ -4,8 +4,8 @@
   "classification_prompt": "提示词/01_分类任务.md",
   "validation_prompt": "提示词/02_校验任务.md",
   "model": "qwen3_5_2b",
-  "max_rounds": 3,
+  "max_rounds": 2,
   "max_invalid_retries": 2,
   "image_detail": "high",
-  "qwen_max_tokens": 512
+  "qwen_max_tokens": 1024
 }
