@@ -4,7 +4,7 @@
   "mmproj": "E:\\模型权重\\Qwen3.5-2B-GGUF\\mmproj-F16.gguf",
   "host": "127.0.0.1",
   "port": 18081,
-  "context_size": 3072,
+  "context_size": 12288,
   "gpu_layers": 99,
   "device": "Vulkan1",
   "mmproj_device": "Vulkan1",
