@@ -86,6 +86,15 @@ def _load_config() -> dict[str, Any]:
     ):
         raise ValueError("qwen_max_tokens 必须是大于等于 1 的整数")
 
+    record_first_type_ids = config.get("record_first_type_ids", [])
+    if not isinstance(record_first_type_ids, list):
+        raise ValueError("record_first_type_ids 必须是字符串数组")
+    normalized_record_first_ids: list[str] = []
+    for index, item in enumerate(record_first_type_ids):
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"record_first_type_ids[{index}] 必须是非空字符串")
+        normalized_record_first_ids.append(item.strip())
+
     image_detail = config.get("image_detail")
     if not isinstance(image_detail, str) or not image_detail.strip():
         raise ValueError("image_detail 必须是非空字符串")
@@ -96,6 +105,7 @@ def _load_config() -> dict[str, Any]:
         "prompt_file": _resolve_module_path(prompt_file.strip()),
         "model": normalized_model,
         "qwen_max_tokens": qwen_max_tokens,
+        "record_first_type_ids": normalized_record_first_ids,
         "image_detail": image_detail.strip(),
     }
 
@@ -141,6 +151,7 @@ def _build_content(
     task_context: str,
     screenshot_data_url: str,
     image_detail: str,
+    phase_instruction: str | None = None,
 ) -> list[dict[str, Any]]:
     context_lines = [line for line in task_context.splitlines() if line.strip()]
     context_step_count = len(context_lines)
@@ -159,7 +170,7 @@ def _build_content(
         + context_text
         + "\n\n资料 C：当前 region 截图，见下图。"
     )
-    return [
+    content: list[dict[str, Any]] = [
         {"type": "text", "text": text},
         {
             "type": "image_url",
@@ -169,6 +180,9 @@ def _build_content(
             },
         },
     ]
+    if phase_instruction:
+        content.append({"type": "text", "text": phase_instruction})
+    return content
 
 
 def _call_model(
@@ -221,7 +235,9 @@ def _extract_message_content(response: Any) -> Any:
         raise RuntimeError("模型输出不是合法 JSON") from exc
 
 
-def _parse_plan_response(response: Any) -> tuple[bool, str | None, str]:
+def _parse_plan_response(
+    response: Any,
+) -> tuple[bool, str | None, bool, str]:
     content = _extract_message_content(response)
     if not isinstance(content, dict):
         raise RuntimeError("规划输出必须是 JSON 对象")
@@ -235,12 +251,16 @@ def _parse_plan_response(response: Any) -> tuple[bool, str | None, str]:
         reason = str(reason)
 
     next_step = content.get("next_step")
+    action_required = content.get("action_required", True)
+    if not isinstance(action_required, bool):
+        raise RuntimeError("规划输出 action_required 必须是布尔值")
+
     if completed:
-        return True, None, reason
+        return True, None, False, reason
 
     if not isinstance(next_step, str) or not next_step.strip():
         raise RuntimeError("任务未完成时 next_step 必须是非空字符串")
-    return False, next_step.strip(), reason
+    return False, next_step.strip(), action_required, reason
 
 
 def plan_next_step(
@@ -290,6 +310,26 @@ def plan_next_step(
     total_start = start_timing()
     screenshot = grab_region_image(region_path)
     screenshot_data_url = _image_data_url(screenshot)
+
+    context_step_count = len(
+        [line for line in task_context.splitlines() if line.strip()]
+    )
+    phase_instruction: str | None = None
+    if validated_task_id in config["record_first_type_ids"]:
+        if context_step_count == 0:
+            phase_instruction = (
+                "阶段指令：本轮是记录当前课程的第一步。"
+                "必须设置 action_required=false，只记录当前课程编号和名称。"
+                "禁止点击、滚动、等待或判定完成。"
+            )
+        else:
+            phase_instruction = (
+                "阶段指令：当前课程记录阶段已经结束。"
+                "本轮必须设置 action_required=true。"
+                "禁止再次输出记录、等待或观察。"
+                "下一步只能点击明确的下一节课程，或在下一节不可见时滚动右侧目录。"
+            )
+
     content = _build_content(
         fixed_prompt,
         validated_task_id,
@@ -297,18 +337,20 @@ def plan_next_step(
         task_context,
         screenshot_data_url,
         config["image_detail"],
+        phase_instruction,
     )
 
     llm_start = start_timing()
     response, usage = _call_model(content, config["model"], config["qwen_max_tokens"])
     llm_ms = float(stop_timing(llm_start, "ms", 1))
-    completed, next_step, reason = _parse_plan_response(response)
+    completed, next_step, action_required, reason = _parse_plan_response(response)
     total_ms = float(stop_timing(total_start, "ms", 1))
 
     return {
         "类型编号": validated_task_id,
         "已完成": completed,
         "下一步规划": next_step,
+        "需要执行": action_required,
         "判断依据": reason,
         "用量": usage,
         "耗时毫秒": {

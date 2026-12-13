@@ -4,5 +4,8 @@
   "prompt_file": "提示词/01_完成判断与下一步规划.md",
   "model": "qwen3_5_2b",
   "image_detail": "high",
-  "qwen_max_tokens": 256
+  "qwen_max_tokens": 256,
+  "record_first_type_ids": [
+    "001"
+  ]
 }
