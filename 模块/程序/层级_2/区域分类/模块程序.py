@@ -5,7 +5,9 @@
 当前截图。校验失败时把候选类型加入排除列表并重新分类。
 
 分类使用 DeepSeek、Hy-4 或本地 Qwen3.5 2B，模型由配置选择。
-程序决策只读取分类 JSON 的 type_id 和校验 JSON 的 match；reason 仅用于日志。
+程序决策只读取分类 JSON 的 type_id 和校验 JSON 的 match；
+reason、evidence、matched_evidence、conflict_evidence、missing_evidence
+仅用于日志、记录和下一轮提示词反馈。
 
 本模块不执行类型对应的操作方法。
 """
@@ -272,7 +274,19 @@ def _log_reason(value: Any) -> str:
     return str(value)
 
 
-def _parse_classification_response(response: Any) -> tuple[str, str]:
+def _log_evidence(value: Any) -> list[str]:
+    """把 evidence 转为日志/反馈文本，不参与程序决策。"""
+    if not isinstance(value, list):
+        return []
+    result: list[str] = []
+    for item in value:
+        text = str(item).strip() if item is not None else ""
+        if text:
+            result.append(text)
+    return result
+
+
+def _parse_classification_response(response: Any) -> tuple[str, str, list[str]]:
     content = _extract_message_content(response)
     if not isinstance(content, dict):
         raise RuntimeError("分类输出必须是 JSON 对象")
@@ -280,10 +294,13 @@ def _parse_classification_response(response: Any) -> tuple[str, str]:
     if not isinstance(type_id, str) or not type_id.strip():
         raise RuntimeError("分类输出缺少非空 type_id")
     reason = _log_reason(content.get("reason"))
-    return type_id.strip(), reason
+    evidence = _log_evidence(content.get("evidence"))
+    return type_id.strip(), reason, evidence
 
 
-def _parse_validation_response(response: Any) -> tuple[bool, str]:
+def _parse_validation_response(
+    response: Any,
+) -> tuple[bool, str, list[str], list[str], list[str]]:
     content = _extract_message_content(response)
     if not isinstance(content, dict):
         raise RuntimeError("校验输出必须是 JSON 对象")
@@ -291,7 +308,10 @@ def _parse_validation_response(response: Any) -> tuple[bool, str]:
     if not isinstance(match, bool):
         raise RuntimeError("校验输出 match 必须是布尔值")
     reason = _log_reason(content.get("reason"))
-    return match, reason
+    matched_evidence = _log_evidence(content.get("matched_evidence"))
+    conflict_evidence = _log_evidence(content.get("conflict_evidence"))
+    missing_evidence = _log_evidence(content.get("missing_evidence"))
+    return match, reason, matched_evidence, conflict_evidence, missing_evidence
 
 
 def _call_model(
@@ -324,6 +344,7 @@ def _build_classification_content(
     image_detail: str,
     excluded_type_ids: list[str],
     correction: str | None = None,
+    validation_feedback: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     text = (
         fixed_prompt
@@ -342,6 +363,24 @@ def _build_classification_content(
             + "、".join(excluded_type_ids)
             + "。只能从其余类型中选择；若没有符合项，返回 XXX。"
         )
+    if validation_feedback:
+        previous_id = validation_feedback.get("candidate_type_id", "")
+        previous_evidence = validation_feedback.get("classification_evidence", [])
+        conflict = validation_feedback.get("conflict_evidence", [])
+        missing = validation_feedback.get("missing_evidence", [])
+        previous_reason = validation_feedback.get("validation_reason", "")
+        feedback_lines = [
+            "上一轮校验反馈：",
+            f"上一轮候选类型：{previous_id}",
+            "分类器上一轮证据：",
+        ]
+        feedback_lines.extend(f"- {item}" for item in previous_evidence)
+        feedback_lines.append("校验器冲突证据：")
+        feedback_lines.extend(f"- {item}" for item in conflict)
+        feedback_lines.append("校验器缺失证据：")
+        feedback_lines.extend(f"- {item}" for item in missing)
+        feedback_lines.append(f"校验器理由：{previous_reason}")
+        tail_parts.append("\n".join(feedback_lines))
     if correction:
         tail_parts.append(correction)
     if tail_parts:
@@ -358,14 +397,22 @@ def _build_validation_content(
     validation_image_data_url: str,
     screenshot_data_url: str,
     image_detail: str,
+    classification_evidence: list[str],
+    classification_reason: str,
 ) -> list[dict[str, Any]]:
+    evidence_lines = "\n".join(f"- {item}" for item in classification_evidence)
+    if not evidence_lines:
+        evidence_lines = "- 分类器未提供结构化证据"
     text = (
         fixed_prompt
         + "\n\n资料 A：候选类型编号和类型描述\n"
         + f"类型编号：{type_definition['type_id']}\n"
         + f"类型描述：{type_definition['description']}\n\n"
         + "资料 B：候选类型校验图，见下图。\n"
-        + "资料 C：当前 region 截图，见下图。"
+        + "资料 C：当前 region 截图，见下图。\n\n"
+        + "资料 D：分类器提供的分类证据\n"
+        + evidence_lines
+        + f"\n分类器理由：{classification_reason}"
     )
     return [
         {"type": "text", "text": text},
@@ -426,7 +473,8 @@ def _classify_round(
     model: str,
     qwen_max_tokens: int,
     max_invalid_retries: int,
-) -> tuple[str, str, list[dict[str, int | float]], int, int]:
+    validation_feedback: dict[str, Any] | None = None,
+) -> tuple[str, str, list[str], list[dict[str, int | float]], int, int]:
     usages: list[dict[str, int | float]] = []
     calls = 0
     invalid_responses = 0
@@ -440,20 +488,21 @@ def _classify_round(
             image_detail,
             excluded_type_ids,
             correction,
+            validation_feedback,
         )
         calls += 1
         try:
             response, usage = _call_model(content, model, qwen_max_tokens)
             usages.append(usage)
-            type_id, reason = _parse_classification_response(response)
+            type_id, reason, evidence = _parse_classification_response(response)
             # 只使用 type_id 控制分类流程；reason 只做记录。
             if type_id.upper() == _UNKNOWN_TYPE_ID:
-                return _UNKNOWN_TYPE_ID, reason, usages, calls, invalid_responses
+                return _UNKNOWN_TYPE_ID, reason, evidence, usages, calls, invalid_responses
             if type_id not in definitions:
                 raise RuntimeError(f"分类输出了类型表中不存在的编号：{type_id}")
             if type_id in excluded_type_ids:
                 raise RuntimeError(f"分类输出了本轮已排除的类型：{type_id}")
-            return type_id, reason, usages, calls, invalid_responses
+            return type_id, reason, evidence, usages, calls, invalid_responses
         except Exception as exc:
             invalid_responses += 1
             correction = (
@@ -477,7 +526,9 @@ def _validate_candidate(
     model: str,
     qwen_max_tokens: int,
     max_invalid_retries: int,
-) -> tuple[bool, str, list[dict[str, int | float]], int, int]:
+    classification_evidence: list[str],
+    classification_reason: str,
+) -> tuple[bool, str, list[str], list[str], list[str], list[dict[str, int | float]], int, int]:
     usages: list[dict[str, int | float]] = []
     calls = 0
     invalid_responses = 0
@@ -490,6 +541,8 @@ def _validate_candidate(
             validation_image_data_url,
             screenshot_data_url,
             image_detail,
+            classification_evidence,
+            classification_reason,
         )
         if correction:
             content.append({
@@ -500,9 +553,20 @@ def _validate_candidate(
         try:
             response, usage = _call_model(content, model, qwen_max_tokens)
             usages.append(usage)
-            match, reason = _parse_validation_response(response)
-            # 只使用 match 控制校验结果；reason 只做记录。
-            return match, reason, usages, calls, invalid_responses
+            match, reason, matched_evidence, conflict_evidence, missing_evidence = (
+                _parse_validation_response(response)
+            )
+            # 只使用 match 控制校验结果；其余字段只做记录与下一轮反馈。
+            return (
+                match,
+                reason,
+                matched_evidence,
+                conflict_evidence,
+                missing_evidence,
+                usages,
+                calls,
+                invalid_responses,
+            )
         except Exception as exc:
             invalid_responses += 1
             correction = (
@@ -593,6 +657,7 @@ def classify_region(
     classification_ms = 0.0
     validation_ms = 0.0
     final_type_id = _UNKNOWN_TYPE_ID
+    validation_feedback: dict[str, Any] | None = None
 
     for round_index in range(1, effective_max_rounds + 1):
         allowed_ids = [
@@ -603,7 +668,14 @@ def classify_region(
             break
 
         classification_start = start_timing()
-        type_id, classification_reason, usages, calls, invalid_count = _classify_round(
+        (
+            type_id,
+            classification_reason,
+            classification_evidence,
+            usages,
+            calls,
+            invalid_count,
+        ) = _classify_round(
             classification_prompt,
             type_table,
             screenshot_data_url,
@@ -613,6 +685,7 @@ def classify_region(
             config["model"],
             config["qwen_max_tokens"],
             config["max_invalid_retries"],
+            validation_feedback,
         )
         classification_ms += float(stop_timing(classification_start, "ms", 1))
         classification_usages.extend(usages)
@@ -623,6 +696,7 @@ def classify_region(
             "轮次": round_index,
             "分类": {
                 "type_id": type_id,
+                "evidence": classification_evidence,
                 "reason": classification_reason,
             },
             "校验": None,
@@ -639,7 +713,16 @@ def classify_region(
         validation_image_data_url = _image_data_url(validation_image)
 
         validation_start = start_timing()
-        match, validation_reason, usages, calls, invalid_count = _validate_candidate(
+        (
+            match,
+            validation_reason,
+            matched_evidence,
+            conflict_evidence,
+            missing_evidence,
+            usages,
+            calls,
+            invalid_count,
+        ) = _validate_candidate(
             validation_prompt,
             definition,
             validation_image_data_url,
@@ -648,6 +731,8 @@ def classify_region(
             config["model"],
             config["qwen_max_tokens"],
             config["max_invalid_retries"],
+            classification_evidence,
+            classification_reason,
         )
         validation_ms += float(stop_timing(validation_start, "ms", 1))
         validation_usages.extend(usages)
@@ -656,6 +741,9 @@ def classify_region(
 
         record["校验"] = {
             "match": match,
+            "matched_evidence": matched_evidence,
+            "conflict_evidence": conflict_evidence,
+            "missing_evidence": missing_evidence,
             "reason": validation_reason,
         }
         records.append(record)
@@ -666,6 +754,13 @@ def classify_region(
 
         validation_failures += 1
         excluded_type_ids.append(type_id)
+        validation_feedback = {
+            "candidate_type_id": type_id,
+            "classification_evidence": classification_evidence,
+            "conflict_evidence": conflict_evidence,
+            "missing_evidence": missing_evidence,
+            "validation_reason": validation_reason,
+        }
 
     classification_usage = _aggregate_usages(classification_usages)
     validation_usage = _aggregate_usages(validation_usages)
