@@ -4,6 +4,8 @@
 操作方法以及当前 region 截图，调用一次 LLM 同时判断任务是否完成，
 并在未完成时给出下一步自然语言规划。
 
+规划模型可选 DeepSeek、Hy-4 或本地 Qwen3.5 2B。
+程序只使用 completed 和 next_step 控制流程，reason 仅用于记录和上下文。
 本模块不执行任何鼠标或键盘操作。
 """
 
@@ -23,6 +25,7 @@ from 模块.程序.层级_1.Deepseekv4_1flash调用.模块程序 import (
     get_token_usage,
 )
 from 模块.程序.层级_1.hy_4_flash调用.模块程序 import call_hy4_flash
+from 模块.程序.层级_1.Qwen3_5_2B调用.模块程序 import call_qwen35_2b
 from 模块.程序.层级_1.选区截图.模块程序 import grab_region_image
 from 模块.程序.层级_1.变量计时器.模块程序 import start_timing, stop_timing
 
@@ -69,8 +72,19 @@ def _load_config() -> dict[str, Any]:
         raise ValueError("prompt_file 必须是非空字符串")
 
     model = config.get("model")
-    if not isinstance(model, str) or model.strip().lower() not in {"deepseek", "hy4"}:
-        raise ValueError("model 只能是 deepseek 或 hy4")
+    if not isinstance(model, str):
+        raise ValueError("model 必须是字符串")
+    normalized_model = model.strip().lower().replace("-", "_").replace(".", "_")
+    if normalized_model not in {"deepseek", "hy4", "qwen3_5_2b"}:
+        raise ValueError("model 只能是 deepseek、hy4 或 qwen3_5_2b")
+
+    qwen_max_tokens = config.get("qwen_max_tokens", 512)
+    if (
+        isinstance(qwen_max_tokens, bool)
+        or not isinstance(qwen_max_tokens, int)
+        or qwen_max_tokens < 1
+    ):
+        raise ValueError("qwen_max_tokens 必须是大于等于 1 的整数")
 
     image_detail = config.get("image_detail")
     if not isinstance(image_detail, str) or not image_detail.strip():
@@ -80,7 +94,8 @@ def _load_config() -> dict[str, Any]:
         "region_file": _resolve_module_path(region_file.strip()),
         "classification_root": _resolve_module_path(classification_root.strip()),
         "prompt_file": _resolve_module_path(prompt_file.strip()),
-        "model": model.strip().lower(),
+        "model": normalized_model,
+        "qwen_max_tokens": qwen_max_tokens,
         "image_detail": image_detail.strip(),
     }
 
@@ -159,8 +174,17 @@ def _build_content(
 def _call_model(
     content: list[dict[str, Any]],
     model: str,
+    qwen_max_tokens: int,
 ) -> tuple[dict[str, Any], dict[str, int | float]]:
-    if model == "hy4":
+    if model == "qwen3_5_2b":
+        response = call_qwen35_2b(
+            [{"role": "user", "content": content}],
+            max_tokens=qwen_max_tokens,
+            temperature=0,
+            response_format={"type": "json_object"},
+            chat_template_kwargs={"enable_thinking": False},
+        )
+    elif model == "hy4":
         response = call_hy4_flash(
             [{"role": "user", "content": content}],
             json_mode=True,
@@ -276,7 +300,7 @@ def plan_next_step(
     )
 
     llm_start = start_timing()
-    response, usage = _call_model(content, config["model"])
+    response, usage = _call_model(content, config["model"], config["qwen_max_tokens"])
     llm_ms = float(stop_timing(llm_start, "ms", 1))
     completed, next_step, reason = _parse_plan_response(response)
     total_ms = float(stop_timing(total_start, "ms", 1))
