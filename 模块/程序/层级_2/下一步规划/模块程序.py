@@ -278,6 +278,19 @@ def _parse_plan_response(
     return False, next_step.strip(), action_required, reason
 
 
+def _sanitize_001_plan(next_step: str) -> tuple[str, bool]:
+    """001 禁止把平时测试当成下一节课程点击。"""
+    if "平时测试" not in next_step and "平时测验" not in next_step:
+        return next_step, False
+    safe_markers = ("跳过", "不点击", "不要点击", "忽略")
+    if any(marker in next_step for marker in safe_markers):
+        return next_step, False
+    return (
+        "在右侧目录内部向下滚动，跳过平时测试，寻找下一节带编号的普通课程。",
+        True,
+    )
+
+
 def plan_next_step(
     task_id: str,
     task_context: str,
@@ -359,6 +372,14 @@ def plan_next_step(
     response, usage = _call_model(content, config["model"], config["qwen_max_tokens"])
     llm_ms = float(stop_timing(llm_start, "ms", 1))
     completed, next_step, action_required, reason = _parse_plan_response(response)
+    if validated_task_id == "001" and not completed and next_step:
+        next_step, plan_corrected = _sanitize_001_plan(next_step)
+        if plan_corrected:
+            action_required = True
+            reason = (
+                "规划误把平时测试当成下一节课程；"
+                "已改为在右侧目录内部向下滚动，跳过平时测试，寻找下一节带编号普通课程。"
+            )
     total_ms = float(stop_timing(total_start, "ms", 1))
 
     return {
